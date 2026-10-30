@@ -14,7 +14,8 @@ from utils import (run_command, pw_dump, find_pw_node,
                    get_prop_with_fallback, find_device_props, parse_edid_monitor_name,
                    pw_dump_invalidate, _get_pw_env, extract_pw_vol_params,
                    iter_pw_devices, find_pw_device_by_id, find_pw_device_by_card_id,
-                   get_device_enum_profiles, get_device_active_profile, _avail_bool)
+                   get_device_enum_profiles, get_device_active_profile, _avail_bool,
+                   extract_pw_routes)
 from audio_helpers import _extract_node_audio_info, volume_controller
 import config
 import platform_paths
@@ -1041,18 +1042,46 @@ def _get_device_active_profile(device_id):
     dev_obj = find_pw_device_by_id(pw_dump(), device_id)
     return get_device_active_profile(dev_obj) if dev_obj else ''
 
-def _switch_bluez_to_a2dp(device_id, node_name):
+def _get_bluez_node_active_port(node_name, pw_data=None):
+    # 读取指定蓝牙节点当前 Output Route 的 active_port；节点不存在/无 Route 返回 ''。
+    # 值来源与设备列表一致：HFP 免提模式为 'handsfree-output'，A2DP 为 'speaker-output'。
+    if pw_data is None:
+        pw_data = pw_dump()
+    for obj in pw_data:
+        if not isinstance(obj, dict) or obj.get('type') != 'PipeWire:Interface:Node':
+            continue
+        props = obj.get('info', {}).get('props', {})
+        if props.get('node.name', '') != node_name:
+            continue
+        params = obj.get('info', {}).get('params', {})
+        if not isinstance(params, dict):
+            return ''
+        _ports, active_port = extract_pw_routes(params)
+        return active_port
+    return ''
+
+def _port_is_handsfree(active_port):
+    # 端口名含 handsfree/headset 即认为当前处于免提形态(HFP/HSP)
+    low = (active_port or '').lower()
+    return 'handsfree' in low or 'headset' in low
+
+def _switch_bluez_to_a2dp(device_id, node_name, active_port=''):
     # 将蓝牙 card 的 profile 切到 A2DP 以启用 AVRCP 控制通道(HFP 下无 AVRCP，音箱按键无处转发)
+    # 返回三态: 'a2dp' 已在/已切到 A2DP；'hfp-only' 设备无 A2DP 能力(仅 HFP/HSP，如部分扩音喇叭)；
+    #          'failed' 有 A2DP 能力但多次切换未生效。
     # 枚举该 Device 的 EnumProfile，优先匹配含 a2dp-sink/a2dp 的可用 profile，避开 headset-head-unit/handsfree
     dev_obj = find_pw_device_by_id(pw_dump(), device_id)
 
-    # 先检查当前 active profile：若设备已在 A2DP 上则直接返回，跳过 set-profile。
-    # 无条件 set-profile 会导致 A2DP Transport 断开重建，音箱播放断开/连接提示音，
-    # 且连接质量较差的设备可能触发反复断连循环(尤其多设备场景)。
+    # 先检查当前 active 状态：profile 名与节点 active_port 双重校验。
+    # 双重校验的必要性(runtime.log 20261030 实测)：设备刚连上 HFP 时，pw-dump 的
+    # device.profile 属性可能是 WirePlumber 恢复的旧值(如 a2dp-sink)，仅凭 profile 名
+    # 会误判"已在 A2DP"而静默跳过切换；节点 Route 的 active_port(handsfree-output)
+    # 才是传输层真实状态。任一维度显示免提即认为不在 A2DP，必须尝试切换。
     current_active = get_device_active_profile(dev_obj) if dev_obj else ''
-    if current_active and current_active.lower().startswith('a2dp'):
+    if (current_active and current_active.lower().startswith('a2dp')
+            and not _port_is_handsfree(active_port)):
         logger.debug(f"蓝牙设备 {node_name} 当前已在 A2DP profile({current_active})，跳过切换")
-        return True
+        return 'a2dp'
 
     available_profiles = []
     if dev_obj:
@@ -1061,7 +1090,7 @@ def _switch_bluez_to_a2dp(device_id, node_name):
                 continue
             available_profiles.append((ep.get('name', ''), ep.get('index', 0)))
 
-    logger.info(f"蓝牙设备 {node_name} (device_id={device_id}) 可用 profiles: {available_profiles}")
+    logger.info(f"蓝牙设备 {node_name} (device_id={device_id}) 当前 profile={current_active or '未知'} active_port={active_port or '未知'} 可用 profiles: {available_profiles}")
 
     # 优先级：a2dp-sink 精确/前缀 > 含 a2dp(排除 headset/handsfree/hfp/hsp/head-unit)
     target = None
@@ -1078,29 +1107,36 @@ def _switch_bluez_to_a2dp(device_id, node_name):
                 break
 
     if target is None:
-        logger.warning(f"蓝牙设备 {node_name} 未找到可用 A2DP profile，跳过切换(可用: {available_profiles})")
-        return False
+        # 仅 HFP/HSP 的设备(部分扩音喇叭)不是配置异常：免提模式是其唯一音频形态，
+        # 0.41 起 HFP 角色本就保留可用，交由调用方按正常激活处理。
+        logger.info(f"蓝牙设备 {node_name} 无可用 A2DP profile(仅 HFP/HSP)，保持免提模式")
+        return 'hfp-only'
 
     target_name, target_index = target
 
     # wpctl set-profile 报成功但 WirePlumber 自动策略可能在 Transport 建立时又把设备拉回 HFP，
-    # 因此切换后必须重新读取 active profile 校验是否真的生效，未生效则重试(最多 3 次)。
+    # 因此切换后必须重新读取 active profile + 节点端口双重校验是否真的生效，未生效则重试(最多 3 次)。
     for attempt in range(3):
         result = run_command(f"{platform_paths.CMD_WPCTL} set-profile {device_id} {target_index}", timeout=5)
         if not result['success']:
             logger.warning(f"蓝牙设备 {node_name} set-profile 命令失败(第{attempt+1}次): {result.get('stderr', '')}")
             time.sleep(1)
             continue
-        # 等待 A2DP Transport 重建后校验 active profile
+        # 等待 A2DP Transport 重建后校验 active profile 与节点端口
         time.sleep(2)
         active = _get_device_active_profile(device_id)
         if active and active.lower().startswith('a2dp'):
+            # profile 名已到 a2dp，再复核节点端口排除"profile 到位但传输仍在免提"的假成功
+            new_port = _get_bluez_node_active_port(node_name)
+            if _port_is_handsfree(new_port):
+                logger.warning(f"蓝牙设备 {node_name} profile 已切到 {active} 但节点端口仍为 {new_port}，第{attempt+1}次重试")
+                continue
             logger.info(f"已将蓝牙设备 {node_name} 切换到 A2DP profile: {target_name} (active={active}, index={target_index})")
-            return True
+            return 'a2dp'
         logger.warning(f"蓝牙设备 {node_name} set-profile 后 active profile 仍为 '{active}'(期望 a2dp)，第{attempt+1}次重试")
 
     logger.error(f"蓝牙设备 {node_name} 多次切换后仍未运行在 A2DP，AVRCP 控制通道可能无法建立，音箱按键将无效")
-    return False
+    return 'failed'
 
 def _wait_bluez_node_stereo(normalized_mac, mac, max_wait=8):
     # A2DP profile 切换触发 Transport 重建，旧 Node(HFP/HSP 单声道)被销毁后
@@ -1134,7 +1170,9 @@ def _wait_bluez_node_stereo(normalized_mac, mac, max_wait=8):
     return False
 
 def activate_bluez_sink(mac):
-    # 连接成功后确保蓝牙 sink 运行在 A2DP profile(启用 AVRCP 控制通道)。
+    # 连接成功后确保蓝牙 sink 节点可用，并尽量运行在 A2DP profile(启用 AVRCP 控制通道)。
+    # - 有 A2DP 能力的设备切换/保持 A2DP
+    # - 仅 HFP/HSP 的设备(部分扩音喇叭)保持免提模式，视为正常激活而非故障
     # 不设默认设备：默认设备完全由用户手动掌控(参见默认设备手动策略)。
     normalized_mac = mac.replace(':', '_')
     for attempt in range(3):
@@ -1153,33 +1191,66 @@ def activate_bluez_sink(mac):
                 node_id = obj.get('id')
                 if node_id is not None:
                     # 把蓝牙 card 切到 A2DP 以启用 AVRCP(否则 HFP 下音箱按键无 AVRCP 控制通道)
-                    # _switch_bluez_to_a2dp 内部已带"已在 A2DP 则跳过"守卫，避免无谓 Transport 重建
+                    # _switch_bluez_to_a2dp 内部带"已在 A2DP 则跳过"守卫(profile 名+节点端口双重校验)，
+                    # 避免无谓 Transport 重建。
                     device_id = props.get('device.id')
                     if device_id is not None:
-                        switched = _switch_bluez_to_a2dp(device_id, node_name)
-                        if not switched:
-                            # headset-roles 配置未生效：设备只有 HFP/HSP profile 无 A2DP。
-                            # 尝试重新部署 WirePlumber 配置并重启，使 headset-roles=[] 生效。
-                            logger.warning(f"蓝牙设备 {node_name} 无 A2DP profile，尝试重新部署 WirePlumber 配置...")
-                            try:
-                                from bluetooth_manager import ensure_wireplumber_bluez_config
-                                ensure_wireplumber_bluez_config()
-                            except Exception as e:
-                                logger.error(f"重新部署 WirePlumber 配置失败: {e}")
-                            # 部署后重试：等待 WirePlumber 重启加载新配置
-                            time.sleep(4)
-                            continue  # 跳到外层 for attempt 重试
+                        node_params = obj.get('info', {}).get('params', {})
+                        node_port = ''
+                        if isinstance(node_params, dict):
+                            _node_ports, node_port = extract_pw_routes(node_params)
+                        switched = _switch_bluez_to_a2dp(device_id, node_name, node_port)
+                        if switched == 'hfp-only':
+                            # 仅免提设备没有 A2DP 能力：免提模式是其唯一音频形态，属正常激活。
+                            # 0.41 已移除 headset-roles 全局禁用(HFP 角色按设计保留可用)，
+                            # 此分支不再触发 WirePlumber 配置重部署。
+                            logger.info(f"蓝牙音频 sink 已激活(免提模式，设备无 A2DP 能力): {node_name} (id={node_id})")
+                            return True
+                        if switched == 'failed':
+                            # 有 A2DP 能力但切换未生效：设备节点存在仍可发声，不算激活失败，
+                            # 避免上层(keep_bluetooth_alive)将其视为未激活而反复重试。
+                            logger.warning(f"蓝牙设备 {node_name} 切换 A2DP 未成功，暂以免提模式运行，可在音频页手动切换 Profile")
+                            return True
                     # A2DP profile 切换会触发 Transport 重建：旧 Node(HFP/HSP, channels=1)被销毁，
                     # 新 Node(A2DP, channels=2)被创建。若不等待新 Node 就绪，前端 pw_dump
                     # 可能读到旧 HFP Node 的 EnumFormat(channel_count=1)，导致设备被错误
                     # 识别为单声道——多设备场景下控制器资源紧张时尤为常见。
                     _wait_bluez_node_stereo(normalized_mac, mac)
-                    logger.info(f"蓝牙音频 sink 已激活(A2DP): {node_name} (id={node_id})")
+                    if device_id is not None:
+                        logger.info(f"蓝牙音频 sink 已激活(A2DP): {node_name} (id={node_id})")
+                    else:
+                        # 无法定位 device.id 时跳过了 profile 校验，不断言 A2DP 状态
+                        logger.info(f"蓝牙音频 sink 已激活: {node_name} (id={node_id})")
                     return True
         if attempt < 2:
             time.sleep(2)
     logger.warning(f"蓝牙音频 sink 激活失败: {mac}")
     return False
+
+def find_bluez_source_node(mac):
+    # 查找指定蓝牙设备的输入方向节点(手机等 A2DP source / HFP 推流到本机时创建，
+    # 命名固定为 bluez_source.<MAC 归一化>)。返回 node.name，未找到返回 ''。
+    normalized_mac = mac.replace(':', '_')
+    for obj in pw_dump():
+        if not isinstance(obj, dict) or obj.get('type') != 'PipeWire:Interface:Node':
+            continue
+        props = obj.get('info', {}).get('props', {})
+        node_name = props.get('node.name', '')
+        if not node_name.startswith('bluez_source.'):
+            continue
+        if normalized_mac in node_name or mac.upper() in node_name:
+            return node_name
+    return ''
+
+def _wait_bluez_source_node(mac, max_wait=5):
+    # 等待 bluez_source 节点出现(设备端发起播放后 AVDTP/SCO transport 建立)。
+    # 返回 node.name，超时返回 ''。
+    for _ in range(max_wait):
+        node = find_bluez_source_node(mac)
+        if node:
+            return node
+        time.sleep(1)
+    return ''
 
 def activate_bluetooth_audio(mac, device_name=None):
     # 手动激活蓝牙音频设备(前端"激活设备"按钮入口)。
@@ -1187,8 +1258,31 @@ def activate_bluetooth_audio(mac, device_name=None):
     # bluez_output.* 节点(常见于 A2DP profile 未协商成功或 WirePlumber 重启后漏接管)，
     # 此时设备名只是 BlueZ alias，activate_audio_device 的 pw_dump 匹配必然失败。
     label = device_name or mac
+    # 先判方向：手机等 A2DP source 设备的节点是 bluez_source.*(输入方向)，
+    # 由设备端开始播放才创建，不能也不需要走 sink 激活(旧逻辑对它必然失败)。
+    role = ''
+    try:
+        from bluetooth_manager import _get_device_audio_role
+        role = _get_device_audio_role(mac)
+    except Exception as e:
+        logger.debug(f"读取设备 {mac} A2DP 方向失败，按 sink 激活兜底: {e}")
+    if role == 'source':
+        node = _wait_bluez_source_node(mac, max_wait=5)
+        if node:
+            logger.info(f"蓝牙音频 source 已就绪: {node}")
+            return {'message': f'设备 {label} 输入通道已就绪，可在音频页选择为输入设备',
+                    'device': label, 'mac': mac}
+        raise DeviceNotFoundError(
+            f'设备 {label} 为音频输入方向(A2DP source)：请在设备端开始播放或选择媒体输出，输入通道出现后即可选择'
+        )
     if activate_bluez_sink(mac):
         return {'message': f'设备 {label} 已激活', 'device': label, 'mac': mac}
+    # UUID 未暴露方向的老设备兜底：sink 激活失败后再确认 source 节点是否已存在
+    node = _wait_bluez_source_node(mac, max_wait=3)
+    if node:
+        logger.info(f"蓝牙音频 source 已就绪(方向兜底): {node}")
+        return {'message': f'设备 {label} 输入通道已就绪，可在音频页选择为输入设备',
+                'device': label, 'mac': mac}
     raise DeviceNotFoundError(
         f'设备 {label} 音频通道激活失败，请确认设备支持 A2DP 并尝试重新连接'
     )

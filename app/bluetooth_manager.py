@@ -1092,6 +1092,45 @@ def check_bluetooth_connections():
 _activating_devices = {}
 _activating_devices_lock = threading.Lock()
 _ACTIVATING_TIMEOUT = 30
+# 连续自动激活失败后的退避表(秒)：第1次失败后静默60s，第2次180s，第3次起300s。
+# 防止 keep-alive 对无法激活的设备(如未开始播放的手机)每分钟反复拉起激活线程，
+# 失败→发 bluetooth.changed SSE→前端重渲染→下一轮再来的闪烁循环(runtime.log 20261030)。
+_activation_fail_counts = {}
+_activation_retry_after = {}
+_ACTIVATION_BACKOFF_STEPS = (60, 180, 300)
+# 设备 A2DP 方向缓存(UUID 集合在连接期间不变，避免每轮保活重复走 D-Bus)
+_audio_role_cache = {}
+
+def _get_device_uuid_shorts(mac):
+    # 读取设备 UUID 短码集合；设备不存在/无 UUID 返回空集合
+    device_path = _find_device_path(mac)
+    if not device_path:
+        return set()
+    try:
+        uuids = _get_property(BLUEZ_IFACE_DEVICE, device_path, 'UUIDs') or []
+    except dbus.exceptions.DBusException as e:
+        logger.debug(f"读取设备 {mac} UUID 失败: {e}")
+        return set()
+    return {_extract_bt_uuid_short(u) for u in uuids}
+
+def _get_device_audio_role(mac):
+    # 判断设备相对本机的 A2DP 方向：
+    #   'sink'   音箱/耳机(暴露 AudioSink 110B)：本机推流给它，走 activate_bluez_sink
+    #   'source' 手机等(暴露 AudioSource 110A)：它推流给本机，节点 bluez_source.*
+    #            由设备端发起播放(AVDTP transport)才创建，本机无法主动拉起
+    #   ''       未知(UUID 未就绪/非音频设备)：按传统 sink 兜底处理
+    cached = _audio_role_cache.get(mac)
+    if cached:
+        return cached
+    shorts = _get_device_uuid_shorts(mac)
+    role = ''
+    if _A2DP_SINK_UUID in shorts:
+        role = 'sink'
+    elif _A2DP_SOURCE_UUID in shorts:
+        role = 'source'
+    if role:
+        _audio_role_cache[mac] = role
+    return role
 
 def keep_bluetooth_alive():
     if _is_manual_power_off():
@@ -1114,22 +1153,50 @@ def keep_bluetooth_alive():
             and mac_us.lower() in obj.get('info', {}).get('props', {}).get('node.name', '').lower()
             for obj in pw_data
         )
-        if not has_sink:
+        mac = dev['mac']
+        if not has_sink and _get_device_audio_role(mac) == 'source':
+            # 手机等 A2DP source 设备：bluez_source.* 节点由设备端开始播放才创建，
+            # "已连接但无节点"是正常待播状态而非故障。不拉起激活线程，
+            # 避免周期性"激活失败"误报与前端闪烁。
+            logger.debug(f"设备 {mac} 为 A2DP source，输入节点将在设备端开始播放后出现，无需激活")
+            continue
+        if has_sink:
+            # 节点已出现：清除该设备的失败退避状态
             with _activating_devices_lock:
-                if dev['mac'] in _activating_devices:
-                    if time.time() - _activating_devices[dev['mac']] > _ACTIVATING_TIMEOUT:
-                        _activating_devices.pop(dev['mac'], None)
+                _activation_fail_counts.pop(mac, None)
+                _activation_retry_after.pop(mac, None)
+        else:
+            with _activating_devices_lock:
+                if mac in _activating_devices:
+                    if time.time() - _activating_devices[mac] > _ACTIVATING_TIMEOUT:
+                        _activating_devices.pop(mac, None)
                     else:
                         continue
-                _activating_devices[dev['mac']] = time.time()
-            threading.Thread(target=_activate_audio, args=(dev['mac'],), daemon=True).start()
+                # 退避期内跳过：连续失败的设备等退避窗口过了再自动重试
+                if time.time() < _activation_retry_after.get(mac, 0):
+                    continue
+                _activating_devices[mac] = time.time()
+            threading.Thread(target=_activate_audio, args=(mac,), daemon=True).start()
 
 def _activate_audio(mac):
+    ok = False
     try:
-        _trust_and_activate_audio(mac)
+        ok = _trust_and_activate_audio(mac) or False
     finally:
         with _activating_devices_lock:
             _activating_devices.pop(mac, None)
+        if ok:
+            with _activating_devices_lock:
+                if _activation_fail_counts.pop(mac, None) is not None:
+                    _activation_retry_after.pop(mac, None)
+                    logger.info(f"蓝牙设备 {mac} 音频激活成功，已重置失败退避")
+        else:
+            with _activating_devices_lock:
+                fails = _activation_fail_counts.get(mac, 0) + 1
+                _activation_fail_counts[mac] = fails
+                backoff = _ACTIVATION_BACKOFF_STEPS[min(fails, len(_ACTIVATION_BACKOFF_STEPS)) - 1]
+                _activation_retry_after[mac] = time.time() + backoff
+            logger.warning(f"蓝牙设备 {mac} 音频激活连续 {fails} 次失败，{backoff}s 内暂停自动激活")
 
 def install_bluetooth_driver():
     pkgs = ["bluez", "bluez-tools", "libspa-0.2-bluetooth", "pipewire", "pipewire-pulse", "wireplumber"]
@@ -1696,10 +1763,27 @@ def _trust_and_activate_audio(mac, is_auto_reconnect=False):
             try:
                 if not _get_property(BLUEZ_IFACE_DEVICE, device_path, 'Connected'):
                     logger.debug(f"设备 {mac} 已断开，跳过音频激活")
-                    return
+                    return False
                 _set_property(BLUEZ_IFACE_DEVICE, device_path, 'Trusted', dbus.Boolean(True))
             except dbus.exceptions.DBusException as e:
                 logger.debug(f"设置设备 Trusted 属性失败: {e}")
+
+        import audio_manager
+        if _get_device_audio_role(mac) == 'source':
+            # A2DP source(手机等)：输入节点由设备端开始播放才创建，本机无法主动激活。
+            # 短暂等待覆盖"用户连接后立即在手机端点播放"的场景，超时则视为待播而非故障。
+            for _ in range(5):
+                time.sleep(1)
+                if audio_manager.find_bluez_source_node(mac):
+                    logger.info(f"设备 {mac} A2DP 输入节点已出现(设备端已开始播放)")
+                    try:
+                        from event_system import event_bus
+                        event_bus.publish('bluetooth.changed')
+                    except Exception as e:
+                        logger.debug(f"发布 bluetooth.changed 事件失败: {e}")
+                    return True
+            logger.info(f"设备 {mac} 为 A2DP source(手机等)：输入节点将在设备端开始播放后出现，无需激活")
+            return False
 
         mac_us = shlex.quote(mac.replace(':', '_'))
         for _ in range(10):
@@ -1708,23 +1792,25 @@ def _trust_and_activate_audio(mac, is_auto_reconnect=False):
             if pw_check["stdout"] and pw_check["stdout"].strip() != "0":
                 break
 
-        import audio_manager
         # 连接成功后确保蓝牙 sink 运行在 A2DP profile(启用 AVRCP)。
         # 不再设默认设备：默认设备完全由用户手动掌控。
-        audio_manager.activate_bluez_sink(mac)
+        ok = audio_manager.activate_bluez_sink(mac)
         # 音频激活后立即推送事件 让前端实时看到设备出现在音频列表中 避免 _trust_and_activate_audio 耗时数秒期间前端无更新
-        try:
-            from event_system import event_bus
-            event_bus.publish('bluetooth.changed')
-        except Exception as e:
-            logger.debug(f"发布 bluetooth.changed 事件失败: {e}")
+        if ok:
+            try:
+                from event_system import event_bus
+                event_bus.publish('bluetooth.changed')
+            except Exception as e:
+                logger.debug(f"发布 bluetooth.changed 事件失败: {e}")
         try:
             _get_reconnect_manager()
         except Exception as e:
             logger.debug(f"获取重连管理器失败: {e}")
+        return ok
     except Exception:
         # 作为 daemon 线程 target，任何未预期异常都不应逃逸到线程顶层
         logger.exception(f"音频激活线程处理设备 {mac} 时发生未预期异常")
+        return False
 
 def _get_max_connections():
     

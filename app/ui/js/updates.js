@@ -244,6 +244,37 @@ async function updateBluetoothStatus() {
     if (typeof loadTetheringStatus === 'function') loadTetheringStatus();
 }
 
+// 卡片内容签名：djb2 哈希，增量更新时跳过内容未变的卡
+function _btCardHtmlSig(html) {
+    let h = 5381;
+    for (let i = 0; i < html.length; i++) h = ((h << 5) + h + html.charCodeAt(i)) | 0;
+    return String(h);
+}
+
+// 信号显示平滑：dBm 四舍五入到 5dB 档位，微小波动不触发卡片重绘闪烁
+function _smoothRssiDisplay(rssiStr) {
+    const s = String(rssiStr || '');
+    const m = s.match(/^(-?\d+)(.*)$/);
+    if (!m) return s;
+    const v = parseInt(m[1], 10);
+    if (isNaN(v)) return s;
+    return (Math.round(v / 5) * 5) + m[2];
+}
+
+// 仅对新卡绑定事件；复用卡保留既有绑定，避免重复触发
+function _bindBtCardEvents(scope) {
+    scope.querySelectorAll('.btn[data-action], .btn-rename[data-action]').forEach(btn => {
+        btn.addEventListener('click', handleDeviceAction);
+    });
+    scope.querySelectorAll('.bt-profile-select').forEach(sel => {
+        _loadBtProfiles(sel);
+        sel.addEventListener('change', _handleBtProfileChange);
+    });
+    scope.querySelectorAll('.bt-mic-toggle').forEach(btn => {
+        btn.addEventListener('click', _handleBtMicToggle);
+    });
+}
+
 async function renderBluetoothDevices(devices, cachedPairedDevices = null) {
     const container = document.getElementById('bluetoothDeviceList');
     if (!container) return;
@@ -280,9 +311,20 @@ async function renderBluetoothDevices(devices, cachedPairedDevices = null) {
         return;
     }
 
-    container.innerHTML = allDevices.map(device => {
+    // 逐卡增量更新：内容未变的卡复用现有 DOM（音频模式下拉/展开态/事件绑定全保留），
+    // 避免 SSE 信号刷新触发全量重建，打断用户正在进行的音频模式选择
+    // 清除非卡片残留(扫描/配对动画、空状态提示)：原全量 innerHTML 隐式完成，增量路径须显式清理
+    container.querySelectorAll(':scope > :not(.device-card)').forEach(el => el.remove());
+    const existingCards = new Map();
+    container.querySelectorAll('.device-card[data-mac]').forEach(card => {
+        existingCards.set(card.dataset.mac, card);
+    });
+
+    const seenMacs = new Set();
+    const freshCards = [];
+    for (const device of allDevices) {
         const pairedInfo = pairedMap.get(device.mac);
-        
+
         device._isPaired = !!pairedInfo || device.paired === true;
         device._isConnected = pairedInfo?.connected === true || device.connected === true;
         device._deviceType = device.type || pairedInfo?.type || pairedInfo?.icon || '';
@@ -291,17 +333,18 @@ async function renderBluetoothDevices(devices, cachedPairedDevices = null) {
         device._rssi = (() => {
             const pr = pairedInfo?.rssi || '';
             const dr = device.rssi != null ? (typeof device.rssi === 'number' ? device.rssi + ' dBm' : String(device.rssi)) : '';
-            
+
             if (!pr && !dr) return '';
             if (!pr) return dr;
             if (!dr) return pr;
-            
+
             const drVal = parseInt(dr);
             const prVal = parseInt(pr);
             if (isNaN(drVal)) return pr;
             if (isNaN(prVal)) return dr;
             return drVal >= prVal ? dr : pr;
         })();
+        device._rssi = _smoothRssiDisplay(device._rssi);
         device._txPower = pairedInfo?.tx_power || '';
         device._servicesResolved = pairedInfo?.services_resolved || false;
         device._modalias = pairedInfo?.modalias || '';
@@ -326,20 +369,42 @@ async function renderBluetoothDevices(devices, cachedPairedDevices = null) {
         if (!displayName || displayName.length < 2) displayName = '未知蓝牙设备';
         device._displayName = displayName;
 
-        return renderDeviceCard('bluetooth', device);
-    }).join('');
+        const html = renderDeviceCard('bluetooth', device);
+        seenMacs.add(device.mac);
+        const old = existingCards.get(device.mac);
+        if (old) {
+            const sig = _btCardHtmlSig(html);
+            if (old.dataset.sig === sig) continue;
+            const tmp = document.createElement('div');
+            tmp.innerHTML = html;
+            const newCard = tmp.firstElementChild;
+            newCard.dataset.sig = sig;
+            old.replaceWith(newCard);
+            _bindBtCardEvents(newCard);
+        } else {
+            freshCards.push({ mac: device.mac, html });
+        }
+    }
 
-    container.querySelectorAll('.btn[data-action], .btn-rename[data-action]').forEach(btn => {
-        btn.addEventListener('click', handleDeviceAction);
+    // 移除已消失设备的卡片
+    existingCards.forEach((card, mac) => {
+        if (!seenMacs.has(mac)) card.remove();
     });
-    
-    container.querySelectorAll('.bt-profile-select').forEach(sel => {
-        _loadBtProfiles(sel);
-        sel.addEventListener('change', _handleBtProfileChange);
-    });
-    container.querySelectorAll('.bt-mic-toggle').forEach(btn => {
-        btn.addEventListener('click', _handleBtMicToggle);
-    });
+
+    // 追加新发现的设备卡（新设备恒在配对列表之后，追加到末尾即为目标顺序）
+    if (freshCards.length) {
+        const frag = document.createDocumentFragment();
+        freshCards.forEach(c => {
+            const tmp = document.createElement('div');
+            tmp.innerHTML = c.html;
+            const card = tmp.firstElementChild;
+            card.dataset.sig = _btCardHtmlSig(c.html);
+            _bindBtCardEvents(card);
+            frag.appendChild(card);
+        });
+        container.appendChild(frag);
+    }
+
     _applyDeviceCardCollapse(container);
 
     // SSE 事件触发全量重渲染后，恢复正在 loading 的设备按钮状态，

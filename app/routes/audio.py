@@ -104,10 +104,11 @@ def audio_activate_device(data: dict = Body(...)):
         raise InvalidParamError("设备名必填")
     mac = data.get('mac')
     if mac:
-        # 蓝牙设备已在 BlueZ 层连接但 PipeWire 未建立 bluez_output 节点：
-        # 此时 device 只是 BlueZ alias，pw_dump 中查不到，必须按 MAC 重建 A2DP sink。
+        # 蓝牙设备已在 BlueZ 层连接但 PipeWire 未建立 bluez_output/bluez_source 节点：
+        # 此时 device 只是 BlueZ alias，pw_dump 中查不到，必须按 MAC 激活。
+        # 方向感知：音箱走 sink(A2DP)激活，手机等 source 设备等待输入通道出现。
         _validate_mac(mac)
-        logger.debug(f"激活蓝牙音频 sink: {device} ({mac})")
+        logger.debug(f"激活蓝牙音频: {device} ({mac})")
         result = audio_manager.activate_bluetooth_audio(mac, device)
     else:
         logger.debug(f"激活音频设备: {device}")

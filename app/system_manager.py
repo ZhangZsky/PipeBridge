@@ -846,20 +846,13 @@ monitor.alsa.rules = [
                 with open(conf_file, 'r') as f:
                     content = f.read()
                 existing_content = content
-                # 内容与目标全等才可跳过；两种格式(0.4/0.5+)均含 headset-roles 标记，可作公共校验
-                if content == bluez_conf_content and 'headset-roles = []' in content:
+                # 内容与目标全等才可跳过；两种格式(0.4/0.5+)均含 monitor.bluez.properties 段，可作公共校验
+                if content == bluez_conf_content and 'monitor.bluez.properties' in content:
                     try:
                         import bluetooth_manager as _bt_mod
                         if _bt_mod.check_bluetooth_audio_ready():
-                            # 额外验证：检查是否有已连接设备仍暴露 HFP/HSP profile。
-                            # check_bluetooth_audio_ready 仅验证 bluez 节点存在，不验证
-                            # headset-roles 配置是否已加载。若旧 WirePlumber 进程未重启，
-                            # 配置文件虽正确但设备仍会协商到 HFP 单声道。
-                            if not _check_headset_roles_effective():
-                                logger.warning("WirePlumber 蓝牙配置文件存在但 headset-roles 未生效(设备仍有 HFP profile)，需重启 WirePlumber 使配置生效")
-                            else:
-                                logger.info("WirePlumber 蓝牙配置内容一致且已生效，跳过部署")
-                                return
+                            logger.info("WirePlumber 蓝牙配置内容一致且蓝牙音频已就绪，跳过部署")
+                            return
                         else:
                             logger.warning("WirePlumber 蓝牙配置文件存在但蓝牙音频组件未就绪，需重启 WirePlumber 使配置生效")
                     except ImportError:
@@ -949,38 +942,6 @@ monitor.alsa.rules = [
         except OSError as e:
             logger.warning(f"WirePlumber 蓝牙配置创建失败: {e}")
             raise ConfigError(f"WirePlumber 蓝牙配置创建失败: {e}")
-
-def _check_headset_roles_effective():
-    """验证 headset-roles = [] 是否真正生效：检查 pw_dump 中是否有任何
-    蓝牙 Device 的 EnumProfile 包含 headset-head-unit/handsfree(即 HFP/HSP profile)。
-    若存在，说明 WirePlumber 仍加载了旧配置(含 HFP)，headset-roles=[] 未生效。
-    注意：此检查仅在已有设备连接时有效；无设备连接时无法枚举 profile，保守返回 True。"""
-    try:
-        from audio_manager import pw_dump, get_device_enum_profiles
-        pw_data = pw_dump()
-        if not pw_data:
-            return True  # 无数据，保守认为已生效
-        for obj in pw_data:
-            if not isinstance(obj, dict):
-                continue
-            if obj.get('type') != 'PipeWire:Interface:Device':
-                continue
-            props = obj.get('info', {}).get('props', {})
-            # 只检查蓝牙设备 (api.bluez5.*)
-            if 'bluez' not in props.get('api', '').lower() and 'bluez' not in props.get('device.api', '').lower():
-                continue
-            profiles = get_device_enum_profiles(obj)
-            for ep in profiles:
-                if ep.get('available') is False:
-                    continue
-                name = ep.get('name', '').lower()
-                if any(k in name for k in ('headset', 'handsfree', 'hfp', 'hsp', 'head-unit')):
-                    logger.debug(f"发现设备仍有 HFP/HSP profile: {name}，headset-roles 配置未生效")
-                    return False
-        return True  # 所有设备均无 HFP/HSP profile，配置已生效
-    except Exception as e:
-        logger.debug(f"检查 headset-roles 生效状态失败(保守认为已生效): {e}")
-        return True
 
 _wp_config_manager = WPConfigManager()
 
