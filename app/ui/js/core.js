@@ -314,7 +314,11 @@ function showPairingState(mac, deviceName) {
 
 async function apiCall(endpoint, options = {}) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), endpoint.includes('/bluetooth/connect') || endpoint.includes('/bluetooth/disconnect') || endpoint.includes('/bluetooth/pair') ? 60000 : 30000);
+    // 蓝牙连接/断开/配对/音频激活可能包含断开重连恢复(最长 ~30s 轮询)，
+    // 30s 会提前掐断导致"请求超时"而后台仍在恢复；统一放宽到 120s。
+    const longRunning = endpoint.includes('/bluetooth/connect') || endpoint.includes('/bluetooth/disconnect')
+        || endpoint.includes('/bluetooth/pair') || endpoint.includes('/audio/activate');
+    const timeout = setTimeout(() => controller.abort(), longRunning ? 120000 : 30000);
     try {
         const response = await fetch(`${API_BASE}${endpoint}`, {
             ...options,

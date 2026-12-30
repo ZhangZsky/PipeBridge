@@ -150,10 +150,15 @@ class EventBus:
 
 event_bus = EventBus()
 
-# 轮询兜底间隔：所有类型统一 1s，保证任意变化前端延迟 < 1s。
-# audio/video 已有实时推送（pw-mon / udev），此处仅兜底漏报或服务重启；
-# bluetooth/system 无独立实时流，依赖此 1s 轮询。间隔统一后逻辑更简单、时差一致。
+# 轮询兜底间隔：按领域差异化，避免打开界面后所有检查都挤在同一秒。
+# bluetooth 需要较快反映连接状态；audio 已有 pw-mon 实时流；video 变化少；system 状态较稳定。
 _CHECK_INTERVAL = 1
+_CHECK_INTERVALS = {
+    'bluetooth': 1,
+    'audio': 2,
+    'video': 5,
+    'system': 3,
+}
 _CHECK_TYPES = ('audio', 'bluetooth', 'video', 'system')
 
 class EventDetector:
@@ -307,20 +312,26 @@ class EventDetector:
             logger.debug(f"USB 重插恢复设备音量失败: {e}")
 
     def _run(self):
-        # 所有类型统一 1s 检测，直接每轮全检，无需 per-type 计时
+        # 按领域差异化间隔检测，避免 audio/video/system 与 bluetooth 同频全量扫描
+        next_checks = {check_type: 0.0 for check_type in _CHECK_TYPES}
         while self._running:
             # 无 SSE 订阅者（web 全部关闭）时暂停全检，消除空转；
             # 清空快照，使下次客户端连接时因快照失配自动全量刷新
             if event_bus.subscriber_count == 0:
                 if self._snapshots:
                     self._snapshots.clear()
+                next_checks = {check_type: 0.0 for check_type in _CHECK_TYPES}
                 time.sleep(_CHECK_INTERVAL)
                 continue
+            now = time.monotonic()
             for check_type in _CHECK_TYPES:
+                if now < next_checks[check_type]:
+                    continue
                 try:
                     getattr(self, f'_check_{check_type}')()
                 except Exception as e:
                     logger.debug(f"事件检测 {check_type} 异常: {e}")
+                next_checks[check_type] = now + _CHECK_INTERVALS[check_type]
             time.sleep(_CHECK_INTERVAL)
 
     def _check_audio(self):

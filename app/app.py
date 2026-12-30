@@ -118,6 +118,7 @@ async def lifespan(app):
         # 每个子步骤独立兜底：任一步失败不得影响其余步骤与服务启动
         for _step_name, _step in (
             ("部署 no-suspend 规则", wpc.deploy_no_suspend_rule),
+            ("部署 HDMI 位深匹配规则", wpc.deploy_hdmi_format_rule),
             # 蜂鸣器禁用采用唯一方案：清理历史遗留规则(WirePlumber 屏蔽规则 + 旧 modprobe.d 黑名单)
             ("清理历史蜂鸣器屏蔽规则", wpc.cleanup_pcspkr_block_rules),
             # 蜂鸣器禁用唯一方案：driver_override 物理拦截，阻止驱动绑定 platform-pcspkr，
@@ -197,6 +198,22 @@ async def pipebridge_error_handler(request, exc):
     return JSONResponse(
         status_code=_ERROR_STATUS.get(exc.code, 500),
         content={'success': False, 'error': exc.message, 'code': exc.code}
+    )
+
+@app.exception_handler(Exception)
+async def unhandled_error_handler(request, exc):
+    # 兜底：未捕获的原始异常原本由 FastAPI 返回 {"detail":"Internal Server Error"}，
+    # 前端只能显示通用 "HTTP error! status: 500"，既看不到原因、日志里也没有堆栈。
+    # 这里统一记录完整堆栈并把异常类型/信息透传给前端，便于现场定位
+    # (例如配对链路中某个 D-Bus/运行时异常的定位)。
+    logger.exception(f"未处理异常 [{request.method} {request.url.path}]: {type(exc).__name__}: {exc}")
+    return JSONResponse(
+        status_code=500,
+        content={
+            'success': False,
+            'error': f'服务器内部错误: {type(exc).__name__}: {str(exc)[:200]}',
+            'code': 'INTERNAL_ERROR'
+        }
     )
 
 app.add_middleware(

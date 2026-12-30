@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bluetooth_manager
 import system_manager
 import platform_paths
-from utils import run_command, _pw_socket_exists
+from utils import run_command, _pw_socket_exists, _stop_nonroot_pw_instances
 
 logger = logging.getLogger('PipeBridge')
 
@@ -75,6 +75,14 @@ def _async_audio_startup(need_pw_setup):
     _async_startup_tasks()
 
 def _async_startup_tasks():
+    # 桌面用户会话的 pipewire/wireplumber 会向 BlueZ 注册竞争端点，抢占蓝牙
+    # transport，导致 root 侧(本应用管理的)PipeWire 永远无法接管蓝牙音频。
+    # 实测根因(日志: PW蓝牙Device对象=0 + 桌面会话 PW 实例并存)。
+    # 必须在部署蓝牙配置/启动保活之前清理，PipeBridge 以 root 独占管理音频。
+    try:
+        _stop_nonroot_pw_instances()
+    except Exception as e:
+        logger.warning(f"清理非 root 音频会话失败: {e}")
     try:
         bluetooth_manager.ensure_wireplumber_bluez_config()
     except Exception as e:
@@ -136,7 +144,8 @@ def _guard_pw_services():
     # 进程守护:PipeWire/WirePlumber 崩溃后主动拉起。start_pw_service 幂等——
     # 进程已存在则直接返回,仅缺失时才启动,不会重复拉起或干扰正常运行。
     # pgrep 始终按 _get_pw_uid()(root=0)过滤: 全系统仅 root 这一份实例,
-    # 桌面用户等其他用户的 PW 进程不会被误判为"已运行"跳过守护, 也不会被误杀。
+    # 桌面用户等其他用户的 PW 进程不会被误判为"已运行"跳过守护；
+    # 它们的实例会被下方 _stop_nonroot_pw_instances 有意清理(端点独占)。
     try:
         from utils import start_pw_service, _get_pw_uid
         pw_uid = _get_pw_uid()
@@ -151,6 +160,12 @@ def _guard_pw_services():
                 start_pw_service(svc)
     except Exception as e:
         logger.debug(f"PipeWire 服务守护检查失败: {e}")
+    # 桌面会话的音频实例可能被 systemd --user 重新拉起，重新抢占蓝牙端点。
+    # 守护周期内重复清理，保证 root 独占(幂等，无实例时零开销)
+    try:
+        _stop_nonroot_pw_instances()
+    except Exception as e:
+        logger.debug(f"非 root 音频会话清理失败: {e}")
 
 def _start_bluetooth_keepalive_timer():
     def _keepalive_loop():

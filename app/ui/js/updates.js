@@ -416,7 +416,13 @@ async function renderBluetoothDevices(devices, cachedPairedDevices = null) {
 
 function _buildPwMacs(devices) {
     const pwMacs = new Set();
+    // 优先信任后端给出的 mac 字段(0.41 起 sink 也带 mac)；节点名正则仅作兜底
+    const addMac = (raw) => {
+        const m = String(raw || '').trim().toUpperCase().replace(/-/g, ':');
+        if (/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(m)) pwMacs.add(m);
+    };
     for (const d of devices) {
+        addMac(d.mac);
         const macMatch = (d.name || '').match(/([0-9a-fA-F]{2})[:_]?([0-9a-fA-F]{2})[:_]?([0-9a-fA-F]{2})[:_]?([0-9a-fA-F]{2})[:_]?([0-9a-fA-F]{2})[:_]?([0-9a-fA-F]{2})/);
         if (macMatch) {
             pwMacs.add(macMatch.slice(1).join(':').toUpperCase());
@@ -436,7 +442,8 @@ async function renderAudioDevices(forceScan = false) {
 
     const pwMacs = _buildPwMacs(audioDevices);
 
-    if (audioDevices.length === 0) {
+    const allAudioDevices = await _supplementBtAudioDevices(audioDevices, pwMacs);
+    if (allAudioDevices.length === 0) {
         const errorMsg = audioResult.error || '';
         container.innerHTML = `
             <div class="empty-state">
@@ -448,15 +455,13 @@ async function renderAudioDevices(forceScan = false) {
                 <p class="empty-state-sub">${errorMsg ? errorMsg : '正在检索蓝牙设备…'}</p>
             </div>
         `;
-        await _supplementBtAudioDevices(container, audioDevices, defaultSink, defaultSource, pwMacs);
         return;
     }
 
-    _renderAudioList(container, audioDevices, defaultSink, defaultSource);
-    await _supplementBtAudioDevices(container, audioDevices, defaultSink, defaultSource, pwMacs);
+    _renderAudioList(container, allAudioDevices, defaultSink, defaultSource);
 }
 
-async function _supplementBtAudioDevices(container, audioDevices, defaultSink, defaultSource, pwMacs) {
+async function _supplementBtAudioDevices(audioDevices, pwMacs) {
     try {
         const pairedDevices = await getPairedDevices();
         const isAudioDevice = (d) => {
@@ -469,66 +474,96 @@ async function _supplementBtAudioDevices(container, audioDevices, defaultSink, d
 
         const allAudioDevices = [...audioDevices];
         const pwNames = new Set(audioDevices.map(d => d.name.toLowerCase()));
+        // 真实卡的 friendly_name(节点描述=蓝牙别名)：节点名不含 MAC 时仍能按别名去重
+        const pwFriendlyNames = new Set(
+            audioDevices.map(d => (d.friendly_name || '').toLowerCase()).filter(Boolean)
+        );
 
         for (const bt of connectedBtAudio) {
-            if (pwMacs.has(bt.mac)) continue;
+            const btMac = (bt.mac || '').toUpperCase();
+            // PipeWire 已接管(后端已给出该设备节点)：不再生成占位卡。
+            // 旧逻辑仅按 node.name 正则提取 MAC，sink 设备缺 mac 字段时一旦
+            // 提取失败就会把"已接管"的音箱错判为"未接管"，与真实卡重复显示。
+            if (btMac && pwMacs.has(btMac)) continue;
             const btName = (bt.alias || bt.name || '').toLowerCase();
-            if (!pwNames.has(btName)) {
-                // 该设备已在 BlueZ 层连接，但 PipeWire 尚未为其建立 bluez_output/bluez_input 节点，
-                // 因此没有 node_id/采样率/声道/音量等任何 PipeWire 侧字段。标记 needs_activate 后：
-                // 1) 渲染层隐藏所有取不到值的详情行与音量控件，避免整卡显示为空或 "-"；
-                // 2) 提供"激活设备"入口，走 /api/audio/activate 按 MAC 重新拉起 A2DP sink。
+            if (!pwNames.has(btName) && !pwFriendlyNames.has(btName)) {
+                const isSource = bt.bt_audio_role === 'source';
+                // 该设备已在 BlueZ 层连接，但 PipeWire 尚未建立 bluez_output/bluez_source/bluez_input 节点。
+                // sink 设备可由本机重新拉起 A2DP；source 设备(手机)必须由手机端开始播放后才创建
+                // bluez_source / bluez_input 节点，不能显示"激活设备"误导用户反复点击。
                 allAudioDevices.push({
                     name: bt.alias || bt.name,
                     friendly_name: bt.alias || bt.name,
-                    state: '已连接(等待音频接管)',
+                    state: isSource ? '已连接(等待手机播放)' : '已连接(等待音频接管)',
                     isBluetooth: true,
                     mac: bt.mac,
                     connected: true,
                     audio_type: 'bluetooth',
                     bt_type: bt.type || bt.icon || '',
-                    role: bt.bt_audio_role || 'sink',
-                    needs_activate: true
+                    role: isSource ? 'source' : (bt.bt_audio_role || 'sink'),
+                    needs_activate: !isSource,
+                    waiting_source: isSource,
+                    // 占位卡也带上 BlueZ 侧硬件信息：未接管不等于"零信息"，
+                    // 厂商/电量/地址与蓝牙页一致，避免看起来像信息丢失
+                    vendor: bt.vendor || '',
+                    battery: bt.battery || '',
+                    extended: {
+                        'device.form_factor': bt.icon || bt.type || '',
+                        'api.bluez5.address': bt.mac || ''
+                    }
                 });
                 pwNames.add(btName);
             }
         }
-
-        if (allAudioDevices.length > audioDevices.length) {
-            _renderAudioList(container, allAudioDevices, defaultSink, defaultSource);
-        } else if (audioDevices.length === 0) {
-            const subEl = container.querySelector('.empty-state-sub');
-            if (subEl) subEl.textContent = '未找到蓝牙音频设备';
-        }
+        return allAudioDevices;
     } catch (e) {
-        if (audioDevices.length === 0) {
-            const subEl = container.querySelector('.empty-state-sub');
-            if (subEl) subEl.textContent = '蓝牙检索失败';
-        }
+        return audioDevices;
     }
 }
 
 function _renderAudioList(container, allAudioDevices, defaultSink, defaultSource) {
     const visibleDevices = allAudioDevices;
 
-    let html = '';
-    if (visibleDevices.length > 0) {
-        html += visibleDevices.map(device => {
-            // 直接信任后端按 role 精确计算的 is_default(sink 比对 defaultSink、source 比对 defaultSource)。
-            // 不再用 device.name===defaultSink||===defaultSource 二次判定:否则 source 的默认名可能
-            // 与某个 sink 交叉命中,导致同时出现两个"默认"且取消默认按钮错乱。
-            // 前端补充的蓝牙设备(无 is_default 字段)用名称兜底判定。
-            const isDefault = device.is_default === true
-                || (device.is_default === undefined
-                    && (device.name === defaultSink || device.name === defaultSource));
-            return renderDeviceCard('audio', device, { isDefault });
-        }).join('');
+    const existingCards = new Map();
+    container.querySelectorAll('.device-card[data-device]').forEach(card => {
+        existingCards.set(card.dataset.device, card);
+    });
+
+    const fragment = document.createDocumentFragment();
+    const freshCards = [];
+    for (const device of visibleDevices) {
+        // 直接信任后端按 role 精确计算的 is_default(sink 比对 defaultSink、source 比对 defaultSource)。
+        // 不再用 device.name===defaultSink||===defaultSource 二次判定:否则 source 的默认名可能
+        // 与某个 sink 交叉命中,导致同时出现两个"默认"且取消默认按钮错乱。
+        // 前端补充的蓝牙设备(无 is_default 字段)用名称兜底判定。
+        const isDefault = device.is_default === true
+            || (device.is_default === undefined
+                && (device.name === defaultSink || device.name === defaultSource));
+        const html = renderDeviceCard('audio', device, { isDefault });
+        const signature = _btCardHtmlSig(html);
+        const existing = existingCards.get(device.name);
+
+        if (existing && existing.dataset.sig === signature) {
+            existingCards.delete(device.name);
+            fragment.appendChild(existing);
+            continue;
+        }
+
+        const template = document.createElement('template');
+        template.innerHTML = html;
+        const card = template.content.firstElementChild;
+        if (!card) continue;
+        card.dataset.sig = signature;
+        freshCards.push(card);
+        fragment.appendChild(card);
     }
-    container.innerHTML = html;
-    _bindAudioActions(container);
+
+    container.replaceChildren(fragment);
+    freshCards.forEach(card => _bindAudioActions(card, false));
+    _applyDeviceCardCollapse(container);
 }
 
-function _bindAudioActions(container) {
+function _bindAudioActions(container, applyCollapse = true) {
     container.querySelectorAll('.btn[data-action]').forEach(btn => {
         btn.addEventListener('click', async (e) => {
             if (isLoading) return;
@@ -684,7 +719,7 @@ function _bindAudioActions(container) {
             }
         });
     });
-    _applyDeviceCardCollapse(container);
+    if (applyCollapse) _applyDeviceCardCollapse(container);
 
     // SSE 事件触发全量重渲染后，恢复正在 loading 的设备按钮状态，
     // 避免用户看到按钮恢复可点击后重复点击，导致后端 per-MAC 锁阻塞卡死
@@ -723,7 +758,7 @@ const SSE_RECONNECT_INTERVAL = 15000;
 
 // 统一刷新管理器：脏标记 + 防抖，统一 SSE 事件与 fallback 轮询的刷新入口。
 const RefreshManager = {
-    FALLBACK_INTERVAL: 200, // SSE 断线兜底轮询间隔（ms）
+    FALLBACK_INTERVAL: 1000, // SSE 断线兜底轮询间隔（ms）：1s 足够保持状态新鲜，避免 200ms 高频请求/重绘
     DEBOUNCE_DELAY: 100,    // SSE 事件到达后的防抖延迟（ms）
     _dirty: {},           // 脏标记：各页面是否有未刷新的数据变化
     _debounceTimers: {},  // 防抖定时器
@@ -990,34 +1025,54 @@ function _applyAudioPayload(devices) {
 async function _updateAudioDevicesInPlace(devices, audioResult) {
     const defaultName = audioResult.default || '';
     const defaultSourceName = audioResult.default_source || '';
-    // 兜底：比对后端 pw 设备集合与当前 DOM 中的非蓝牙补充卡集合，不一致则全量重绘清残留
-    // （蓝牙补充卡 bluetooth-audio 由 _supplementBtAudioDevices 独立管理，不参与此比对）
-    const backendNames= new Set(devices.map(d => d.name));
-    const pwCards = Array.from(
+    // 兜底：比对后端 pw 设备集合与当前 DOM 卡片集合，不一致则全量重绘清残留。
+    // 注意：真实蓝牙节点卡(bluez_output.*)同样带 bluetooth-audio 类，不能按类名排除，
+    // 旧写法把真实蓝牙卡全部排除后与后端全集比长度，只要存在蓝牙设备就恒 mismatch，
+    // 差分刷新退化为每次全量重绘；补充卡(仅 alias 无节点名)单独识别并独立核对。
+    const backendNames = new Set(devices.map(d => d.name));
+    const allCards = Array.from(
         document.querySelectorAll('#audioDeviceList .device-card[data-device]')
-    ).filter(c => !c.classList.contains('bluetooth-audio'));
-    let mismatch = pwCards.length !== devices.length;
+    );
+    const isSupplementCard = (card) => {
+        const devName = String(card.getAttribute('data-device') || '').toLowerCase();
+        // 真实蓝牙节点卡的 data-device 恒为 bluez_output/bluez_source/bluez_input 前缀
+        return card.classList.contains('bluetooth-audio') && !!card.getAttribute('data-mac')
+            && !devName.startsWith('bluez_');
+    };
+    const domNames = new Set(allCards.map(c => String(c.getAttribute('data-device') || '')));
+    let mismatch = allCards.length === 0 && devices.length > 0;
     if (!mismatch) {
-        for (const card of pwCards) {
-            if (!backendNames.has(card.getAttribute('data-device'))) { mismatch = true; break; }
+        // 后端新增节点(如蓝牙被接管后出现 bluez_output)：DOM 缺卡则全量重绘
+        for (const d of devices) {
+            if (!domNames.has(d.name)) { mismatch = true; break; }
+        }
+    }
+    if (!mismatch && devices.length > 0) {
+        // 后端已移除的节点：DOM 中存在对应的真实卡则全量重绘清残留
+        // (devices 为空的瞬时失败不触发，避免 pw-dump 抖动把整页刷成占位卡)
+        for (const card of allCards) {
+            if (isSupplementCard(card)) continue;
+            if (!backendNames.has(String(card.getAttribute('data-device') || ''))) { mismatch = true; break; }
         }
     }
     // 蓝牙音频补充卡核对：补充卡由已连接蓝牙音频派生，设备断开后 PipeWire 集合可能不变
     // (mismatch=false)，导致断开的蓝牙音频卡残留。故单独核对 DOM 中的蓝牙补充卡是否
     // 仍对应当前已连接的蓝牙音频设备，不一致则触发全量重绘由 _supplementBtAudioDevices 重建。
     if (!mismatch) {
-        const btCards = Array.from(
-            document.querySelectorAll('#audioDeviceList .device-card.bluetooth-audio[data-mac]')
-        );
+        const btCards = allCards.filter(isSupplementCard);
         if (btCards.length > 0) {
             try {
                 const paired = await getPairedDevices();
                 const connectedBtMacs = new Set(
                     paired.filter(d => d.connected).map(d => (d.mac || '').toUpperCase())
                 );
+                // PipeWire 已接管的设备集合：占位卡对应的设备一旦出现真实节点卡，
+                // 占位卡必须撤下(否则与真实卡并存形成"错乱"的双卡)
+                const takenOverMacs = _buildPwMacs(devices);
                 for (const card of btCards) {
                     const mac = (card.getAttribute('data-mac') || '').toUpperCase();
-                    if (mac && !connectedBtMacs.has(mac)) { mismatch = true; break; }
+                    if (!mac) continue;
+                    if (!connectedBtMacs.has(mac) || takenOverMacs.has(mac)) { mismatch = true; break; }
                 }
             } catch (e) { /* 拉取失败时不误判，交由后续刷新处理 */ }
         }

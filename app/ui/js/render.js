@@ -143,6 +143,7 @@ function _renderBtCard(device) {
 
 function _renderAudioCard(device, { isDefault }) {
     const needsActivate = device.needs_activate === true;
+    const waitingSource = device.waiting_source === true;
     const isConnected = device.connected === true;
     const displayName = device.friendly_name || device.name;
     const isBtDevice = device.isBluetooth || device.name.includes('bluez_');
@@ -181,6 +182,10 @@ function _renderAudioCard(device, { isDefault }) {
     const devFormFactor = ext['device.form_factor'] || '';
     const devDescription = ext['device.description'] || '';
     const nodeDriver = ext['node.driver'] || '';
+    // 蓝牙侧硬件信息：真实卡来自后端 mac/bt_type，未接管占位卡来自 BlueZ 补充数据
+    const btMacAddr = (isBtDevice && device.mac) ? String(device.mac).toUpperCase() : '';
+    const deviceVendorName = device.vendor || '';
+    const deviceBatteryPct = device.battery || '';
 
     const devDesc = device.description || devNick || '';
 
@@ -245,9 +250,10 @@ function _renderAudioCard(device, { isDefault }) {
                 ${isDefault && device.role === 'source' ? '<span class="status-badge connected default-badge">默认输入</span>' : ''}
                 ${!isDefault && device.role === 'source' ? '<span class="input-device-badge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="10" height="10"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>输入设备</span>' : ''}
                 ${isOutputBlocked ? '<span class="status-badge output-blocked-badge">输出不可用</span>' : ''}
+                ${device.streaming ? '<span class="status-badge connected">推流中</span>' : ''}
                 ${typeLabel ? `<span class="status-badge type-badge">${escapeHtml(typeLabel)}</span>` : ''}
-                ${isBtDevice && isConnected && !isBtSource ? '<span class="status-badge connected">蓝牙已连接</span>' : ''}
-                ${isBtSource && isConnected && !isDefault && !typeLabel ? '<span class="status-badge connected">蓝牙输入</span>' : ''}
+                ${isBtDevice && isConnected ? '<span class="status-badge connected">蓝牙已连接</span>' : ''}
+                ${isBtSource && !isDefault && !typeLabel ? '<span class="status-badge connected">蓝牙输入</span>' : ''}
             </div>
 
             <div class="device-details">
@@ -255,10 +261,12 @@ function _renderAudioCard(device, { isDefault }) {
                     <span class="detail-label">状态</span>
                     <span class="detail-value ${isInactive ? 'inactive-state' : ''}">${stateText}</span>
                 </div>
-                ${needsActivate ? `
+                ${needsActivate || waitingSource ? `
                 <div class="device-detail-row">
                     <span class="detail-label">提示</span>
-                    <span class="detail-value inactive-state">音频服务尚未接管该设备，点击"激活设备"重试</span>
+                    <span class="detail-value inactive-state">${waitingSource
+                        ? '手机是 A2DP 音频来源：请在手机蓝牙详情中开启媒体音频，并开始播放/选择本机为输出，输入节点会自动出现'
+                        : '音频服务尚未接管该设备，点击"激活设备"重试'}</span>
                 </div>
                 ` : `
                 <div class="device-detail-row">
@@ -288,7 +296,7 @@ function _renderAudioCard(device, { isDefault }) {
                     <span class="detail-value mono detail-value-sm">${chMapText}</span>
                 </div>
                 ` : ''}
-                ${!isBtSource && !needsActivate ? `
+                ${!needsActivate ? `
                 <div class="device-detail-row volume-control-row">
                     <span class="detail-label">音量</span>
                     <div class="volume-control">
@@ -317,7 +325,7 @@ function _renderAudioCard(device, { isDefault }) {
                     ).join('')}</div>`;
                 })()}
                 ` : ''}
-                ${!isBtSource && !needsActivate && (device.channel_count || 0) >= 2 ? `
+                ${!needsActivate && (device.channel_count || 0) >= 2 ? `
                 <div class="device-detail-row volume-control-row">
                     <span class="detail-label">平衡</span>
                     <div class="balance-control">
@@ -363,7 +371,13 @@ function _renderAudioCard(device, { isDefault }) {
                     ${vendorText ? `<div class="device-detail-row"><span class="detail-label">硬件ID</span><span class="detail-value mono detail-value-xs">${escapeHtml(vendorText)}</span></div>` : ''}
                     ${busPath ? `<div class="device-detail-row"><span class="detail-label">总线路径</span><span class="detail-value mono detail-value-xs">${escapeHtml(busPath)}</span></div>` : ''}
                     ${devFormFactor ? `<div class="device-detail-row"><span class="detail-label">形态</span><span class="detail-value">${escapeHtml(FORM_FACTOR_LABELS[devFormFactor] || devFormFactor)}</span></div>` : ''}
+                    ${btMacAddr ? `<div class="device-detail-row"><span class="detail-label">地址</span><span class="detail-value mono detail-value-sm">${escapeHtml(btMacAddr)}</span></div>` : ''}
+                    ${deviceVendorName ? `<div class="device-detail-row"><span class="detail-label">厂商</span><span class="detail-value">${escapeHtml(deviceVendorName)}</span></div>` : ''}
+                    ${deviceBatteryPct ? `<div class="device-detail-row"><span class="detail-label">电量</span><span class="detail-value">${escapeHtml(deviceBatteryPct)}</span></div>` : ''}
                     ${devDescription ? `<div class="device-detail-row"><span class="detail-label">设备描述</span><span class="detail-value detail-value-md">${escapeHtml(devDescription)}</span></div>` : ''}
+                    ${ext['api.bluez5.codec'] ? `<div class="device-detail-row"><span class="detail-label">蓝牙编码</span><span class="detail-value">${escapeHtml(ext['api.bluez5.codec'])}</span></div>` : ''}
+                    ${ext['api.bluez5.profile'] ? `<div class="device-detail-row"><span class="detail-label">蓝牙 Profile</span><span class="detail-value">${escapeHtml(ext['api.bluez5.profile'])}</span></div>` : ''}
+                    ${isBtDevice && device.active_profile ? `<div class="device-detail-row"><span class="detail-label">当前 Profile</span><span class="detail-value">${escapeHtml(device.active_profile)}</span></div>` : ''}
                     ${nodeDriver ? `<div class="device-detail-row"><span class="detail-label">节点驱动</span><span class="detail-value mono detail-value-sm">${escapeHtml(nodeDriver)}</span></div>` : ''}
                     ${monitorSource ? `<div class="device-detail-row"><span class="detail-label">监听源</span><span class="detail-value mono detail-value-sm">${escapeHtml(monitorSource)}</span></div>` : ''}
                     ${(device.channels && device.channels.length > 0) ? `
@@ -379,7 +393,7 @@ function _renderAudioCard(device, { isDefault }) {
                 ${!needsActivate && !isDefault && isPwManaged && !isOutputBlocked ? `<button class="btn btn-secondary" data-action="setDefault" data-device="${escapeAttr(deviceName)}">设为默认</button>` : ''}
                 ${!needsActivate && device.role === 'source' && isPwManaged ? `<button class="btn btn-record" data-action="toggleRecord" data-device="${escapeAttr(deviceName)}">录制</button>` : ''}
                 ${!needsActivate && device.role !== 'source' && isPwManaged && !isOutputBlocked ? `<button class="btn btn-accent" data-action="playDing" data-device="${escapeAttr(deviceName)}" data-channels="${encodeURIComponent(JSON.stringify((device.channels || []).map(c => ({position: (c.position || c.channel || '').toUpperCase(), label: CH_POS_LABELS[c.position || c.channel] || c.channel}))))}">播放测试</button>` : ''}
-                ${isBtDevice && isConnected && !isBtSource ? `<button class="btn btn-danger" data-action="disconnectBtAudio" data-mac="${escapeAttr(device.mac)}">断开</button>` : ''}
+                ${isBtDevice && isConnected && device.mac ? `<button class="btn btn-danger" data-action="disconnectBtAudio" data-mac="${escapeAttr(device.mac)}">断开</button>` : ''}
             </div>
         </div>
     `;

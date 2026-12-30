@@ -399,16 +399,33 @@ def is_obex_agent_ready():
             return False
 
 
-_agent_manager = None
+_agent_manager = None          # 默认 Agent(NoInputNoOutput, /pipebridge/agent)
+_agent_pin = None              # PIN 输入 Agent(KeyboardDisplay, /pipebridge/agent-pin)
 _agent_lock = threading.Lock()
 _agent_registered = False
 
-def ensure_agent():
-    global _agent_manager, _agent_registered
+# Agent IO 能力策略：
+#   默认 Agent 用 NoInputNoOutput —— BlueZ 对绝大多数设备选择 Just Works，
+#   配对全自动免 PIN(0.41 之前的既定行为)。
+#   恒用 KeyboardDisplay 会让部分设备改走 Passkey Entry 认证模型，本机拿不到
+#   对端显示的 6 位动态码，Agent 只能回 0 → AuthenticationFailed → 前端弹
+#   PIN 输入框(用户看到"多了一步输 PIN")。故 KeyboardDisplay 仅在用户显式
+#   提供 PIN 时临时切换为默认 Agent，配对完成后立即切回。
+AGENT_PATH_DEFAULT = '/pipebridge/agent'
+# 注意: D-Bus 对象路径不允许 '-'，只能用 [A-Za-z0-9_]，
+# 上一版误用 '/pipebridge/agent-pin' 导致注册报
+# "Invalid object path ... contains invalid character '-'"
+AGENT_PATH_PIN = '/pipebridge/agent_pin'
+
+def ensure_agent(force=False):
+    # force=True: 跳过"已注册则 Introspect 校验"的乐观短路,强制重新注册。
+    # 用于 bluetoothd 重启后的恢复——重启后 /org/bluez 仍可 Introspect,
+    # 乐观短路无法感知 Agent 注册已随 bluetoothd 进程丢失。
+    global _agent_manager, _agent_pin, _agent_registered
     from bluetooth_manager import _get_system_bus, BLUEZ_SERVICE, BLUEZ_IFACE_AGENT_MANAGER
 
     with _agent_lock:
-        if _agent_registered and _agent_manager is not None:
+        if not force and _agent_registered and _agent_manager is not None:
             try:
                 bus = _get_system_bus()
                 if bus is not None:
@@ -433,16 +450,55 @@ def ensure_agent():
                     except Exception as e:
                         logger.debug(f"注销旧 Agent 失败: {e}")
                     _agent_manager = None
-                agent_obj = _PersistentAgent(bus, '/pipebridge/agent')
+                if _agent_pin is not None:
+                    try:
+                        _agent_pin.remove_from_connection()
+                    except Exception as e:
+                        logger.debug(f"注销旧 PIN Agent 失败: {e}")
+                    _agent_pin = None
+                agent_obj = _PersistentAgent(bus, AGENT_PATH_DEFAULT)
                 agent_mgr = dbus.Interface(
                     bus.get_object(BLUEZ_SERVICE, '/org/bluez'),
                     BLUEZ_IFACE_AGENT_MANAGER
                 )
-                agent_mgr.RegisterAgent('/pipebridge/agent', 'KeyboardDisplay')
-                agent_mgr.RequestDefaultAgent('/pipebridge/agent')
+                # 默认 NoInputNoOutput(Just Works 全自动配对)；
+                # KeyboardDisplay 的 PIN Agent 同时注册但不作为默认，供带 PIN 配对临时切换
+                agent_mgr.RegisterAgent(AGENT_PATH_DEFAULT, 'NoInputNoOutput')
+                agent_mgr.RequestDefaultAgent(AGENT_PATH_DEFAULT)
                 _agent_manager = agent_obj
                 _agent_registered = True
-                logger.info("持久蓝牙 Agent 已注册，可处理入站连接")
+
+                # PIN Agent 尽力而为注册：失败只影响"用户手动输 PIN"的高级路径，
+                # 绝不能让默认 Agent 整体注册失败——否则所有配对都会
+                # CommandError('蓝牙 Agent 未注册')(HTTP 500)
+                agent_pin_obj = None
+                try:
+                    agent_pin_obj = _PersistentAgent(bus, AGENT_PATH_PIN)
+                    try:
+                        agent_mgr.RegisterAgent(AGENT_PATH_PIN, 'KeyboardDisplay')
+                    except dbus.exceptions.DBusException as reg_err:
+                        if 'AlreadyExists' not in str(reg_err):
+                            raise
+                        # 旧实例残留注册(bluetoothd 未随旧进程退出清理)：
+                        # 注销残留后重试一次，而不是放弃 PIN 配对能力。
+                        # 注销本身可能因"注册属于已死连接"而抛 DoesNotExist，单独兜底
+                        logger.warning(f"PIN Agent 路径存在残留注册，注销后重试: {reg_err}")
+                        try:
+                            agent_mgr.UnregisterAgent(AGENT_PATH_PIN)
+                        except dbus.exceptions.DBusException as unreg_err:
+                            logger.debug(f"注销 PIN Agent 残留注册未成功(继续重试注册): {unreg_err}")
+                        agent_mgr.RegisterAgent(AGENT_PATH_PIN, 'KeyboardDisplay')
+                    _agent_pin = agent_pin_obj
+                    logger.info("持久蓝牙 Agent 已注册(默认 NoInputNoOutput/Just Works，PIN Agent 待命)，可处理入站连接")
+                except Exception as e:
+                    _agent_pin = None
+                    logger.warning(f"PIN Agent 注册失败(带PIN配对不可用，普通配对不受影响): {e}")
+                    if agent_pin_obj is not None:
+                        try:
+                            agent_pin_obj.remove_from_connection()
+                        except Exception:
+                            pass
+                    logger.info("持久蓝牙 Agent 已注册(默认 NoInputNoOutput/Just Works)")
                 return True
             except dbus.exceptions.DBusException as e:
                 error_msg = str(e)
@@ -453,6 +509,12 @@ def ensure_agent():
                     except Exception as e:
                         logger.debug(f"注销旧 Agent 失败: {e}")
                     _agent_manager = None
+                if _agent_pin is not None:
+                    try:
+                        _agent_pin.remove_from_connection()
+                    except Exception as e:
+                        logger.debug(f"注销旧 PIN Agent 失败: {e}")
+                    _agent_pin = None
                 
                 if 'UnknownMethod' in error_msg and attempt < max_retries - 1:
                     logger.debug("BlueZ 服务可能正在重启，等待 2 秒后重试...")
@@ -465,11 +527,11 @@ def ensure_agent():
         return False
 
 def release_agent():
-    global _agent_manager, _agent_registered
+    global _agent_manager, _agent_pin, _agent_registered
     from bluetooth_manager import _get_system_bus, BLUEZ_SERVICE, BLUEZ_IFACE_AGENT_MANAGER
 
     with _agent_lock:
-        if _agent_manager is None:
+        if _agent_manager is None and _agent_pin is None:
             return
         try:
             bus = _get_system_bus()
@@ -477,16 +539,41 @@ def release_agent():
                 bus.get_object(BLUEZ_SERVICE, '/org/bluez'),
                 BLUEZ_IFACE_AGENT_MANAGER
             )
-            agent_mgr.UnregisterAgent('/pipebridge/agent')
+            agent_mgr.UnregisterAgent(AGENT_PATH_DEFAULT)
+            agent_mgr.UnregisterAgent(AGENT_PATH_PIN)
         except dbus.exceptions.DBusException as e:
             logger.debug(f"注销 Agent 失败: {e}")
         try:
             _agent_manager.remove_from_connection()
         except Exception as e:
             logger.debug(f"移除 Agent 连接失败: {e}")
+        try:
+            if _agent_pin is not None:
+                _agent_pin.remove_from_connection()
+        except Exception as e:
+            logger.debug(f"移除 PIN Agent 连接失败: {e}")
         _agent_manager = None
+        _agent_pin = None
         _agent_registered = False
         logger.info("持久蓝牙 Agent 已注销")
+
+def _switch_default_agent(path):
+    """临时切换 BlueZ 默认 Agent(配对期间在 Just Works 与 PIN 输入能力间切换)。"""
+    from bluetooth_manager import _get_system_bus, BLUEZ_SERVICE, BLUEZ_IFACE_AGENT_MANAGER
+    try:
+        bus = _get_system_bus()
+        if bus is None:
+            logger.warning("切换默认 Agent 失败: 系统总线不可用")
+            return False
+        agent_mgr = dbus.Interface(
+            bus.get_object(BLUEZ_SERVICE, '/org/bluez'),
+            BLUEZ_IFACE_AGENT_MANAGER
+        )
+        agent_mgr.RequestDefaultAgent(path)
+        return True
+    except dbus.exceptions.DBusException as e:
+        logger.warning(f"切换默认 Agent 到 {path} 失败: {e}")
+        return False
 
 def _dbus_pair_device(mac, pin=None, timeout=20):
     from bluetooth_manager import (
@@ -496,7 +583,14 @@ def _dbus_pair_device(mac, pin=None, timeout=20):
 
     logger.debug(f"[配对] 开始配对 {mac}, PIN={'有' if pin else '无'}, 超时={timeout}s")
 
-    if not ensure_agent():
+    # ensure_agent 内部涉及 D-Bus 对象导出/注册，异常类型不受控；
+    # 此处若不在 try 内，任何原始异常都会逃逸成无信息量的 HTTP 500
+    try:
+        agent_ok = ensure_agent()
+    except Exception as e:
+        logger.exception(f"[配对] {mac} Agent 注册过程发生未预期异常")
+        raise CommandError(f'蓝牙 Agent 注册异常: {str(e)[:150]}')
+    if not agent_ok:
         logger.error(f"[配对] {mac} Agent 未注册，无法配对")
         raise CommandError('蓝牙 Agent 未注册，无法配对')
 
@@ -519,13 +613,24 @@ def _dbus_pair_device(mac, pin=None, timeout=20):
     # 可重试的错误：AuthenticationTimeout / ConnectionAttemptFailed / Page Timeout
     _RETRYABLE_ERRORS = ('AuthenticationTimeout', 'ConnectionAttemptFailed', 'PageTimeout')
 
+    # 用户显式提供 PIN 时，临时把默认 Agent 切到 KeyboardDisplay(带输入能力，
+    # BlueZ 才会回调 RequestPinCode/RequestPasskey 取用户输入的 PIN)；
+    # 未提供 PIN 时保持 NoInputNoOutput 默认 Agent，走 Just Works 全自动配对。
+    if pin and _agent_pin is not None:
+        if not _switch_default_agent(AGENT_PATH_PIN):
+            logger.warning(f"[配对] {mac} PIN Agent 切换失败，仍以默认 Agent 尝试")
+    elif pin:
+        logger.warning(f"[配对] {mac} PIN Agent 未注册，以默认 Agent 尝试带 PIN 配对")
+
     def _attempt_pair(device_path):
         """执行一次 dbus-send Pair 并解析结果，返回 (success, result_dict, error_name, raw_output)"""
         with _agent_lock:
+            if _agent_manager is None and _agent_pin is None:
+                raise CommandError('蓝牙 Agent 不可用')
             if _agent_manager is not None:
                 _agent_manager.set_pairing_pin(pin)
-            else:
-                raise CommandError('蓝牙 Agent 不可用')
+            if _agent_pin is not None:
+                _agent_pin.set_pairing_pin(pin)
 
         try:
             cmd = f"dbus-send --system --print-reply --dest=org.bluez {shlex.quote(device_path)} {BLUEZ_IFACE_DEVICE}.Pair"
@@ -591,6 +696,8 @@ def _dbus_pair_device(mac, pin=None, timeout=20):
             with _agent_lock:
                 if _agent_manager is not None:
                     _agent_manager.clear_pairing_pin()
+                if _agent_pin is not None:
+                    _agent_pin.clear_pairing_pin()
 
     # 首次配对尝试
     try:
@@ -634,6 +741,11 @@ def _dbus_pair_device(mac, pin=None, timeout=20):
     except Exception as e:
         logger.error(f"[配对] {mac} 配对异常: {e}", exc_info=True)
         raise CommandError(f'配对失败: {str(e)[:200]}')
+    finally:
+        # 无论成败，恢复默认的 NoInputNoOutput(Just Works) Agent，
+        # 避免下一次无 PIN 配对继续走 Passkey Entry 认证模型
+        if pin:
+            _switch_default_agent(AGENT_PATH_DEFAULT)
 
 def _quick_discover_device(mac):
     # 连接前快速扫描：委托 bluetooth_manager 的公共发现逻辑，统一扫描/超时/清理行为

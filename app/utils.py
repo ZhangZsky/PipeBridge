@@ -163,6 +163,72 @@ def _stop_legacy_user_pw(service_name):
     except Exception as e:
         logger.debug(f"清理旧版用户 PW 残留失败: {e}")
 
+_nonroot_stop_streak = 0
+
+def _stop_nonroot_pw_instances():
+    """停止所有非 root 用户的 pipewire/wireplumber/pipewire-pulse 实例。
+
+    PipeBridge 以 root 独占管理系统音频(全系统仅 root 一份 PW 实例)。桌面用户
+    会话自带的 PW 会向 BlueZ 注册自己的 MediaEndpoint，蓝牙 transport 会被协商
+    到桌面会话端点上，root 侧 PipeWire 因此完全看不到蓝牙设备(已连接但
+    "等待音频接管"，PW蓝牙Device对象=0)。实测日志确认此为蓝牙音频不接管的
+    根因。启动时与端点恢复时调用本函数清理，幂等。
+    返回被停止实例的描述列表(空列表表示无冲突)。
+    SIGTERM 后复核存活，仍存活的升级 SIGKILL；对"被 systemd 反复拉起"的
+    场景做连续计数，每 10 次输出一次可执行指引(避免日志刷屏)。
+    """
+    global _nonroot_stop_streak
+    stopped = []
+    try:
+        def _list_targets():
+            targets = []
+            ps = run_command("ps -eo uid,pid,comm 2>/dev/null", timeout=5)
+            for line in (ps.get('stdout') or '').splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                uid_s, pid_s, comm = parts[0], parts[1], ' '.join(parts[2:])
+                if not uid_s.isdigit() or int(uid_s) == 0:
+                    continue
+                if comm not in ('pipewire', 'wireplumber', 'pipewire-pulse'):
+                    continue
+                targets.append((uid_s, pid_s, comm))
+            return targets
+
+        targets = _list_targets()
+        for uid_s, pid_s, comm in targets:
+            run_command(f"kill {shlex.quote(pid_s)} 2>/dev/null", timeout=3)
+            stopped.append(f"uid={uid_s} pid={pid_s} {comm}")
+        if targets:
+            # SIGTERM 复核：仍存活的(刚被拉起/忽略信号)升级 SIGKILL，
+            # 否则会残留竞争端点
+            time.sleep(1)
+            still = {(u, p, c) for u, p, c in _list_targets()}
+            for uid_s, pid_s, comm in targets:
+                if (uid_s, pid_s, comm) in still:
+                    run_command(f"kill -9 {shlex.quote(pid_s)} 2>/dev/null", timeout=3)
+                    logger.warning(f"非 root 音频实例 {comm}(pid={pid_s}) 未响应 SIGTERM，已 SIGKILL")
+        if stopped:
+            _nonroot_stop_streak += 1
+            if _nonroot_stop_streak == 1 or _nonroot_stop_streak % 10 == 0:
+                logger.warning(
+                    f"已停止非 root 音频会话实例(该会话向 BlueZ 注册了竞争端点，"
+                    f"蓝牙 transport 被抢占导致 root 侧无法接管): {stopped}")
+                if _nonroot_stop_streak >= 10:
+                    logger.warning(
+                        f"桌面会话的音频服务已被连续清理 {_nonroot_stop_streak} 次"
+                        f"(systemd 在反复重新拉起)。PipeBridge 需独占蓝牙音频端点；"
+                        f"如需长期运行建议注销该桌面会话，或停用其对应用户的"
+                        f"pipewire/pipewire-pulse/wireplumber 用户级服务")
+            else:
+                logger.info(f"已停止非 root 音频会话实例(第 {_nonroot_stop_streak} 次): {stopped}")
+            time.sleep(1)
+        else:
+            _nonroot_stop_streak = 0
+    except Exception as e:
+        logger.warning(f"停止非 root 音频实例失败: {e}")
+    return stopped
+
 def start_pw_service(service_name):
     pw_env = _get_pw_env()
     log_file = f"/tmp/{service_name}-0.log"
@@ -470,9 +536,29 @@ def is_real_sink(obj):
     return ('auto_null' not in name and 'null-sink' not in name
             and 'dummy' not in name and 'Dummy' not in desc)
 
+def is_bluetooth_audio_source_stream(obj):
+    # PipeWire 0.3/0.4 对“手机 -> 本机”的 A2DP source 有两种常见呈现：
+    # 1) node.name=bluez_source.*，media.class=Audio/Source
+    # 2) node.name=bluez_input.*，media.class=Stream/Output/Audio
+    # 第二种在 WirePlumber 0.5 + bluez5 上更常见，本质是远端手机推来的
+    # playback stream；若只按 Audio/Source 过滤，会把真实已推流的手机漏掉。
+    if not isinstance(obj, dict) or obj.get('type') != 'PipeWire:Interface:Node':
+        return False
+    props = obj.get('info', {}).get('props', {})
+    node_name = props.get('node.name', '').lower()
+    if not node_name.startswith('bluez_input.'):
+        return False
+    if props.get('media.class', '') != 'Stream/Output/Audio':
+        return False
+    factory = props.get('factory.name', '')
+    profile = props.get('api.bluez5.profile', '')
+    return factory == 'api.bluez5.a2dp.source' or profile == 'a2dp-source'
+
 def is_real_audio_source(obj):
     if not isinstance(obj, dict) or obj.get('type') != 'PipeWire:Interface:Node':
         return False
+    if is_bluetooth_audio_source_stream(obj):
+        return True
     props = obj.get('info', {}).get('props', {})
     mc = props.get('media.class', '')
     if mc not in ('Audio/Source', 'Audio/Source/Virtual'):

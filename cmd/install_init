@@ -164,7 +164,12 @@ if [ -n "$WP_VERSION" ]; then
 fi
 WP_CONF_DIR="/etc/wireplumber/wireplumber.conf.d"
 mkdir -p "$WP_CONF_DIR"
-WP_ASSET_SRC="${TRIM_APPDEST}/assets/$([ "$WP_IS_LEGACY" = "0" ] && echo "51-pipebridge-bluez.conf" || echo "51-pipebridge-bluez-legacy.conf")"
+# 资产实际位于 app/assets/ (与运行期 system_manager 的 os.path.dirname(__file__)/assets 同源)；
+# 旧路径 ${TRIM_APPDEST}/assets 不存在 → 每次安装都部署失败，应用首启再补部署并
+# 强制重启 WirePlumber，打断正在播放的音频。兼容两种布局：优先 app/assets，回退 assets。
+ASSETS_DIR="${TRIM_APPDEST}/app/assets"
+[ -d "$ASSETS_DIR" ] || ASSETS_DIR="${TRIM_APPDEST}/assets"
+WP_ASSET_SRC="${ASSETS_DIR}/$([ "$WP_IS_LEGACY" = "0" ] && echo "51-pipebridge-bluez.conf" || echo "51-pipebridge-bluez-legacy.conf")"
 if [ -f "$WP_ASSET_SRC" ]; then
     cp -f "$WP_ASSET_SRC" "$WP_CONF_DIR/51-pipebridge-bluez.conf"
     log_level "SUCCESS" "WirePlumber 蓝牙配置已部署 (WirePlumber ${WP_VERSION:-未知}, 格式: $([ "$WP_IS_LEGACY" = "0" ] && echo "0.5+" || echo "0.4 兼容"))"
@@ -185,7 +190,7 @@ fi
 log_level "STEP" "步骤5.5: 部署 Logind 旁路配置(headless 蓝牙音频必需)"
 
 # 复用步骤4 的 WP_IS_LEGACY 判定；旁路 lua 唯一来源为应用资产，运行期 self_heal 读取同一文件
-LUA_SRC="${TRIM_APPDEST}/assets/60-pipebridge-no-logind.lua"
+LUA_SRC="${ASSETS_DIR}/60-pipebridge-no-logind.lua"
 if [ "$WP_IS_LEGACY" = "1" ]; then
     if [ -f "$LUA_SRC" ]; then
         mkdir -p /etc/wireplumber/bluetooth.lua.d
@@ -202,7 +207,7 @@ fi
 log_level "STEP" "步骤5.6: 回填蓝牙固件(若缺失)"
 
 # 固件资产目录树镜像 /lib/firmware 结构(rtl_bt/、brcm/、ar3k/、qca/ 等)，逐文件回填缺失项；尺寸校验由运行期自愈兜底
-FW_SRC="${TRIM_APPDEST}/assets/firmware"
+FW_SRC="${ASSETS_DIR}/firmware"
 if [ -d "$FW_SRC" ]; then
     FW_OK=0; FW_FAIL=0
     while IFS= read -r -d '' f; do

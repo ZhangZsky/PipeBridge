@@ -14,7 +14,8 @@ from utils import (run_command, pw_dump, find_pw_node,
                    get_prop_with_fallback, find_device_props, parse_edid_monitor_name,
                    pw_dump_invalidate, _get_pw_env, extract_pw_vol_params,
                    iter_pw_devices, find_pw_device_by_id, find_pw_device_by_card_id,
-                   get_device_enum_profiles, get_device_active_profile, _avail_bool,
+                  get_device_enum_profiles, get_device_active_profile, _avail_bool,
+                  is_bluetooth_audio_source_stream,
                    extract_pw_routes)
 from audio_helpers import _extract_node_audio_info, volume_controller
 import config
@@ -82,6 +83,8 @@ _PLAY_TEST_DRAIN_SEC = 0.45
 _PLAY_TEST_BT_WARMUP_MAX_SEC = 3.0
 _PLAY_TEST_BT_DRAIN_SEC = 0.8
 _PLAY_TEST_POLL_INTERVAL_SEC = 0.15
+# 上次扫描的 sink 数量(日志降噪: 仅数量变化时才 INFO)
+_last_sink_count = -1
 
 def _check_pw_running_only():
     # 检查 PipeWire 是否可用(运行且 pw-dump 有数据) 返回 bool
@@ -343,6 +346,7 @@ def diagnose_missing_alsa_output(force=False):
         return reported
 
 def _scan_audio_devices():
+    global _last_sink_count
     # 扫描前做一次"有播放能力却无输出节点"的只读诊断(不改设备状态)：
     # 1s 兜底轮询(_check_audio)与本扫描共用此入口，异常声卡会在日志留下一次清晰原因。
     diagnose_missing_alsa_output()
@@ -352,7 +356,7 @@ def _scan_audio_devices():
     default_source_name = get_default_source_name()
     # 注:不再用 _parse_wpctl_default() 兜底,它返回的是 description(友好名)而非 node.name,
     # 会污染匹配导致默认标签失效。get_default_*_name 内部已含 pw-metadata + wpctl-id 反查两级兜底。
-    logger.info(f"默认设备检测: sink='{default_sink_name}', source='{default_source_name}'")
+    logger.debug(f"默认设备检测: sink='{default_sink_name}', source='{default_source_name}'")
 
     if not sinks:
         pw_types = {}
@@ -362,7 +366,12 @@ def _scan_audio_devices():
                 pw_types[t] = pw_types.get(t, 0) + 1
         logger.info(f"PipeWire 无 Audio/Sink 节点，pw-dump 节点类型: {pw_types}")
     else:
-        logger.info(f"PipeWire 发现 {len(sinks)} 个 Audio/Sink")
+        # 兜底轮询(1s)也会触发全量扫描，逐次 INFO 会刷爆日志(2 分钟数百行)；
+        # 仅在设备数量变化时 INFO，其余降为 DEBUG
+        if len(sinks) != _last_sink_count:
+            logger.info(f"PipeWire 发现 {len(sinks)} 个 Audio/Sink (上次 {_last_sink_count})")
+        else:
+            logger.debug(f"PipeWire 发现 {len(sinks)} 个 Audio/Sink")
 
     connected_hdmi = _get_connected_hdmi_info()
     hdmi_monitor_names = [h.get('monitor_name', '').upper() for h in connected_hdmi if h.get('monitor_name')]
@@ -385,9 +394,23 @@ def _scan_audio_devices():
 
         audio_type = _classify_audio_type(name, friendly_name, props, device_props, hdmi_monitor_names, 'sink')
 
+        # 蓝牙 sink(bluez_output.*)补充元数据：与 source 分支对齐。
+        # 修复：sink 分支缺失 mac/isBluetooth/connected/bt_type 等字段，导致
+        # 已被 PipeWire 接管的蓝牙音箱在音频页丢失"蓝牙已连接"徽标/MAC/断开按钮，
+        # 且前端只能靠 node.name 正则猜 MAC，一旦节点名不规范就会误生成
+        # "已连接(等待音频接管)"占位卡与真实卡并存/互相顶替的错乱。
+        bt_mac = str(get_prop_with_fallback(props, device_props, 'api.bluez5.address', '') or '')
+        is_bt_sink = bool(bt_mac) or 'bluez' in name.lower() \
+            or 'bluez' in str(device_props.get('device.api', '') or '').lower()
+        bt_connected = False
+        if is_bt_sink:
+            bt_conn_prop = str(device_props.get('api.bluez5.connection', '') or '').lower()
+            # 连接属性缺失时按"节点已存在即已连接"兜底(bluez 节点随断链销毁)
+            bt_connected = (bt_conn_prop == 'connected') if bt_conn_prop else True
+
         is_default = (name == default_sink_name)
         if is_default:
-            logger.info(f"设备 '{name}' 被标记为默认输出")
+            logger.debug(f"设备 '{name}' 被标记为默认输出")
 
         audio_info = _extract_node_audio_info(sink, pw_data)
         alsa_card_index = audio_info['extended'].get('alsa.card')
@@ -409,6 +432,15 @@ def _scan_audio_devices():
             'is_default': is_default,
             'audio_type': audio_type,
             'role': 'sink',
+            'mac': bt_mac,
+            'isBluetooth': is_bt_sink,
+            'connected': bt_connected,
+            'bt_type': device_props.get('device.form-factor')
+                       or device_props.get('api.bluez5.icon') or '',
+            'codec': get_prop_with_fallback(props, device_props, 'api.bluez5.codec'),
+            'bluetooth_profile': get_prop_with_fallback(props, device_props, 'api.bluez5.profile'),
+            'needs_activate': False,
+            'waiting_source': False,
             'node_id': node_id,
             'volume': audio_info['volume'],
             'volume_flat': audio_info['volume_flat'],
@@ -428,12 +460,13 @@ def _scan_audio_devices():
             'extended': audio_info['extended'],
             'output_unavailable_reason': output_unavailable_reason,
         })
-        logger.info(f"[PW] {name}: type={audio_type}, vol={audio_info['volume']}%, muted={audio_info['muted']}, rate={audio_info['sample_rate']}, fmt='{audio_info['sample_format']}', ch={audio_info['channel_count']}, ports={len(audio_info['ports'])}, active_port='{audio_info['active_port']}'")
+        logger.debug(f"[PW] {name}: type={audio_type}, vol={audio_info['volume']}%, muted={audio_info['muted']}, rate={audio_info['sample_rate']}, fmt='{audio_info['sample_format']}', ch={audio_info['channel_count']}, ports={len(audio_info['ports'])}, active_port='{audio_info['active_port']}'")
 
     source_devices = _scan_audio_sources(pw_data)
     devices.extend(source_devices)
 
-    logger.info(f"音频设备总计: {len(devices)} 个 (Sink: {len(devices) - len(source_devices)}, Source: {len(source_devices)})")
+    _last_sink_count = len(sinks)
+    logger.debug(f"音频设备总计: {len(devices)} 个 (Sink: {len(devices) - len(source_devices)}, Source: {len(source_devices)})")
     return {'devices': devices, 'default': default_sink_name, 'default_source': default_source_name}
 
 def _scan_audio_sources(pw_data=None):
@@ -449,12 +482,14 @@ def _scan_audio_sources(pw_data=None):
         props = info.get('props', {})
         node_id = src.get('id')
         name = props.get('node.name', '')
-        friendly_name = props.get('node.description', '') or props.get('node.nick', '') or name
-        if not name:
-            continue
-
         device_id_prop = props.get('device.id')
         device_props = find_device_props(pw_data, device_id_prop) if device_id_prop is not None else {}
+        friendly_name = (device_props.get('device.alias')
+                         or props.get('node.description', '')
+                         or props.get('node.nick', '')
+                         or name)
+        if not name:
+            continue
 
         audio_type = _classify_audio_type(name, friendly_name, props, device_props, role='source')
 
@@ -462,6 +497,18 @@ def _scan_audio_sources(pw_data=None):
         alsa_card_index = audio_info['extended'].get('alsa.card')
 
         is_default_source = (name == default_source_name)
+        is_bt_source_stream = is_bluetooth_audio_source_stream(src)
+        bt_mac = props.get('api.bluez5.address', '')
+        bt_connected = (
+            is_bt_source_stream
+            or str(device_props.get('api.bluez5.connection', '')).lower() == 'connected'
+        )
+        if is_bt_source_stream and str(info.get('state', '') or '') == 'running':
+            state_text = '推流中'
+        elif is_default_source:
+            state_text = '默认'
+        else:
+            state_text = '可用'
         # 同一张 ALSA 卡若被诊断为"有播放能力却建不出输出节点"(如 USB 带宽不足)，
         # 在它的输入设备卡片上附带原因，让用户知道这张卡为什么没有输出可选。
         card_output_block_reason = _get_alsa_output_block_reason(alsa_card_index)
@@ -469,11 +516,20 @@ def _scan_audio_sources(pw_data=None):
             'name': name,
             'friendly_name': friendly_name,
             'driver': 'pipewire',
-            'state': '默认' if is_default_source else '可用',
+            'state': state_text,
             'is_default': is_default_source,
             'audio_type': audio_type,
             'role': 'source',
             'node_id': node_id,
+            'mac': bt_mac,
+            'isBluetooth': bool(bt_mac),
+            'connected': bt_connected,
+            'bt_type': device_props.get('device.form-factor') or device_props.get('api.bluez5.icon') or '',
+            'codec': props.get('api.bluez5.codec', ''),
+            'bluetooth_profile': props.get('api.bluez5.profile', ''),
+            'streaming': is_bt_source_stream,
+            'needs_activate': False,
+            'waiting_source': False,
             'volume': audio_info['volume'],
             'volume_flat': audio_info['volume_flat'],
             'volume_db': audio_info['volume_db'],
@@ -492,7 +548,7 @@ def _scan_audio_sources(pw_data=None):
             'extended': audio_info['extended'],
             'output_unavailable_reason': card_output_block_reason,
         })
-        logger.info(f"[PW Source] {name}: type={audio_type}, rate={audio_info['sample_rate']}, fmt='{audio_info['sample_format']}', ch={audio_info['channel_count']}")
+        logger.debug(f"[PW Source] {name}: type={audio_type}, rate={audio_info['sample_rate']}, fmt='{audio_info['sample_format']}', ch={audio_info['channel_count']}")
 
     return devices
 
@@ -1228,15 +1284,21 @@ def activate_bluez_sink(mac):
     return False
 
 def find_bluez_source_node(mac):
-    # 查找指定蓝牙设备的输入方向节点(手机等 A2DP source / HFP 推流到本机时创建，
-    # 命名固定为 bluez_source.<MAC 归一化>)。返回 node.name，未找到返回 ''。
+    # 查找指定蓝牙设备的输入方向节点(手机等 A2DP source / HFP 推流到本机时创建)。
+    # 兼容两种命名：
+    #   bluez_source.<MAC>       —— 旧版/部分环境的 Audio/Source 节点
+    #   bluez_input.<MAC>        —— WirePlumber 0.5 + bluez5 常见的 Stream/Output/Audio 节点
     normalized_mac = mac.replace(':', '_')
     for obj in pw_dump():
         if not isinstance(obj, dict) or obj.get('type') != 'PipeWire:Interface:Node':
             continue
         props = obj.get('info', {}).get('props', {})
         node_name = props.get('node.name', '')
-        if not node_name.startswith('bluez_source.'):
+        if not (node_name.startswith('bluez_source.')
+                or node_name.startswith('bluez_input.')):
+            continue
+        media_class = props.get('media.class', '')
+        if media_class not in ('Audio/Source', 'Audio/Source/Virtual', 'Stream/Output/Audio'):
             continue
         if normalized_mac in node_name or mac.upper() in node_name:
             return node_name
@@ -1277,6 +1339,35 @@ def activate_bluetooth_audio(mac, device_name=None):
         )
     if activate_bluez_sink(mac):
         return {'message': f'设备 {label} 已激活', 'device': label, 'mac': mac}
+    # sink 节点不存在时，仅切 profile 无法恢复(节点都还没有)。
+    # 旧逻辑此处直接报错，用户点"激活设备"永远无效；现执行与保活链路相同的
+    # 断开重连恢复：Disconnect→Connect 让当前 WirePlumber 重新协商 A2DP endpoint。
+    try:
+        from bluetooth_manager import (
+            _recover_audio_sink_by_reconnect,
+            _audio_sink_recovery_last, _AUDIO_SINK_RECOVERY_COOLDOWN,
+        )
+        last_try = _audio_sink_recovery_last.get(mac, 0)
+        if time.time() - last_try < _AUDIO_SINK_RECOVERY_COOLDOWN:
+            remaining = int(_AUDIO_SINK_RECOVERY_COOLDOWN - (time.time() - last_try))
+            raise CommandError(
+                f'设备 {label} 恢复重连处于冷却期(约 {remaining}s)，请稍后重试')
+        if _recover_audio_sink_by_reconnect(mac):
+            return {'message': f'设备 {label} 已重新连接并激活音频通道', 'device': label, 'mac': mac}
+    except (DeviceNotFoundError, CommandError):
+        raise
+    except Exception as e:
+        logger.warning(f"设备 {mac} 断开重连恢复异常(继续诊断): {e}")
+    # 重连仍未恢复：最后一级——重启 WirePlumber 重新向 BlueZ 注册 MediaEndpoint。
+    # (不再以 check_bluetooth_audio_ready 为门槛：它只看 bluez 枚举节点存在与否，
+    #  端点注册丢失时仍返回 True，导致该分支永远不触发——这正是
+    #  "已连接但长期无节点"的盲区。_restart_wireplumber_for_endpoints 自带 600s 冷却)
+    try:
+        from bluetooth_manager import _restart_wireplumber_for_endpoints
+        if _restart_wireplumber_for_endpoints(mac):
+            return {'message': f'设备 {label} 已重新注册音频端点并激活', 'device': label, 'mac': mac}
+    except Exception as e:
+        logger.warning(f"设备 {mac} WirePlumber 端点级恢复失败: {e}")
     # UUID 未暴露方向的老设备兜底：sink 激活失败后再确认 source 节点是否已存在
     node = _wait_bluez_source_node(mac, max_wait=3)
     if node:
@@ -1644,7 +1735,8 @@ def start_recording(device_name, filename=None):
     if not node:
         raise DeviceNotFoundError(f'找不到音频源设备: {device_name}')
     props = node.get('info', {}).get('props', {})
-    if props.get('media.class') not in ('Audio/Source', 'Audio/Source/Virtual'):
+    if (props.get('media.class') not in ('Audio/Source', 'Audio/Source/Virtual')
+            and not is_bluetooth_audio_source_stream(node)):
         raise InvalidParamError('仅支持录制输入源(蓝牙源/麦克风/监听源)')
     node_name = props.get('node.name') or device_name
 

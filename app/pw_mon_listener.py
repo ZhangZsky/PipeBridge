@@ -109,28 +109,30 @@ class _PwMonListener:
             self._flusher_started = True
 
         # pw-dump -m 输出多行 pretty-print JSON 数组，无法逐行解析：按顶层方括号配对累积一个完整数组后整体解析
-        buf = b''
+        buf = bytearray()
         depth = 0        # 顶层 [ ] 嵌套深度(仅统计括号，字符串内的括号需忽略)
         in_str = False   # 是否处于 JSON 字符串字面量内
         escape = False    # 上一个字符是否为转义符 \
         start_idx = -1    # 当前顶层数组起始下标
+        scan_idx = 0      # 已扫描位置：跨 chunk 保留，避免每次从 0 重复扫描整个缓冲
         while self._running:
             chunk = self._proc.stdout.read(4096)
             if not chunk:
                 # 子进程结束
                 break
-            buf += chunk
+            buf.extend(chunk)
             if len(buf) > _MAX_BUFFER_LEN:
                 # 畸形输出兜底：丢弃并重置状态，避免内存无界增长
                 logger.warning("pw-dump 累积缓冲超上限，重置解析状态")
-                buf = b''
+                buf = bytearray()
                 depth = 0
                 in_str = False
                 escape = False
                 start_idx = -1
+                scan_idx = 0
                 continue
-            # 扫描新到达的字节，按括号配对切分出完整的顶层 JSON 数组
-            i = 0
+            # 只扫描本 chunk 新增的字节，按括号配对切分出完整的顶层 JSON 数组
+            i = scan_idx
             n = len(buf)
             while i < n:
                 c = buf[i]
@@ -151,13 +153,15 @@ class _PwMonListener:
                     if depth > 0:
                         depth -= 1
                         if depth == 0 and start_idx >= 0:
-                            self._handle_array(buf[start_idx:i + 1])
+                            self._handle_array(bytes(buf[start_idx:i + 1]))
                             # 已消费到 i，裁剪缓冲并重置扫描
                             buf = buf[i + 1:]
                             start_idx = -1
+                            scan_idx = 0
                             i = -1
                             n = len(buf)
                 i += 1
+            scan_idx = i
 
     def _handle_array(self, raw):
         # 解析一个完整的顶层 JSON 数组(pw-dump -m 每次变化输出的对象列表)，逐个对象处理

@@ -182,7 +182,11 @@ def setup_pipewire():
     # 启动 PipeWire/pipewire-pulse/WirePlumber 用户级服务 顺序 pipewire(等 socket 就绪)->pipewire-pulse->wireplumber 已运行则直接返回 返回 dict(message) pipewire/wireplumber 未安装或启动后进程 socket 未就绪抛 CommandError
     # 关键: "已运行"判定必须同时满足"当前用户进程存在"与"socket就绪"两个条件,
     # 防止检测到其他用户(如桌面用户)的 pipewire 进程而误判跳过启动。
-    if check_pipewire_running() and _pw_socket_exists() and check_wireplumber_running():
+    # 短路条件必须同时包含 pipewire-pulse：否则 pipewire/wireplumber 在运行而
+    # pipewire-pulse 缺失时(常见于整机重启后仅部分拉起)，此处直接返回"已运行"，
+    # 一键修复也走同一短路 → 永远不会补启 pipewire-pulse，系统页持续误报未运行。
+    if (check_pipewire_running() and _pw_socket_exists()
+            and check_wireplumber_running() and check_pipewire_pulse_running()):
         return {'message': '已运行'}
 
     logger.debug("PipeWire/WirePlumber 未运行，开始配置...")
@@ -211,6 +215,11 @@ def setup_pipewire():
     if not check_pipewire_running() or not _pw_socket_exists():
         logger.error("PipeWire 启动失败（进程或 socket 异常）")
         raise CommandError('PipeWire 启动失败')
+    if not check_pipewire_pulse_running():
+        # pipewire-pulse 缺失不影响 PipeWire 本体，降级为告警不阻断；
+        # 但必须暴露真实状态(返回值带上)，避免"修复成功"假象
+        logger.warning("pipewire-pulse 启动后未检测到进程，PulseAudio 兼容层不可用")
+        return {'message': 'PipeWire 已启动，但 pipewire-pulse 未运行，请查看 /tmp/pipewire-pulse-0.log'}
 
     logger.debug("PipeWire 服务启动成功")
     return {'message': '已启动'}
@@ -681,6 +690,26 @@ monitor.alsa.rules = [
         )
         return result
 
+    def deploy_hdmi_format_rule(self):
+        # 仅对 ELD 为 16-bit 的 HDMI/DP 输出强制 S16LE，更高位深显示器保持 PipeWire 默认协商
+        content = """monitor.alsa.rules = [
+  {
+    matches = [
+      {
+        "node.name" = "~alsa_output.*(hdmi|displayport).*"
+        "alsa.resolution_bits" = 16
+      }
+    ]
+    actions = {
+      update-props = {
+        audio.format = "S16LE"
+      }
+    }
+  }
+]
+"""
+        return self.deploy_rule(rule_name='52-pipebridge-hdmi-s16le', content=content)
+
     # 重启 WirePlumber 使新部署的 monitor.alsa.rules 等规则生效
     def restart_wireplumber(self):
         # 重启 WirePlumber 会话管理器令新写入规则文件真正加载生效 deploy_rule 只写文件不重载 WirePlumber 仅启动时读 conf.d 规则 故部署降权/防挂起规则后须重启才生效 会短暂中断音频路由(启动阶段可接受)
@@ -846,8 +875,10 @@ monitor.alsa.rules = [
                 with open(conf_file, 'r') as f:
                     content = f.read()
                 existing_content = content
-                # 内容与目标全等才可跳过；两种格式(0.4/0.5+)均含 monitor.bluez.properties 段，可作公共校验
-                if content == bluez_conf_content and 'monitor.bluez.properties' in content:
+                # 内容与目标全等才可跳过；0.4 含 monitor.bluez.properties 段、0.5+ 含
+                # wireplumber.profiles 段，任一存在即证明读到的是完整配置(而非空/半写文件)
+                if content == bluez_conf_content and (
+                        'monitor.bluez.properties' in content or 'wireplumber.profiles' in content):
                     try:
                         import bluetooth_manager as _bt_mod
                         if _bt_mod.check_bluetooth_audio_ready():
@@ -860,8 +891,17 @@ monitor.alsa.rules = [
                         return
                 elif content != bluez_conf_content:
                     logger.info("WirePlumber 蓝牙配置内容与目标不一致，将重新部署并强制重启 WirePlumber")
+                    # 取证：连续启动都报"内容不一致"但来源不明时，记录两侧长度与哈希，
+                    # 定位是哪一方被改写(安装部署旧版/手工修改/半写文件)
+                    import hashlib
+                    _old_h = hashlib.md5(content.encode('utf-8')).hexdigest()[:12]
+                    _new_h = hashlib.md5(bluez_conf_content.encode('utf-8')).hexdigest()[:12]
+                    logger.info(f"配置内容差异取证: 现有 len={len(content)} md5={_old_h}, 资产 len={len(bluez_conf_content)} md5={_new_h}")
             except OSError as e:
                 logger.warning(f"读取WirePlumber配置文件失败: {e}")
+        else:
+            # 取证：上次部署已写盘但本次启动时文件不存在——定位是谁删除/回滚了配置
+            logger.info(f"蓝牙配置文件不存在(将由本次部署创建): {conf_file}")
 
         content_changed = (existing_content != bluez_conf_content)
 

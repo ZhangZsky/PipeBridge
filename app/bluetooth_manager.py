@@ -238,9 +238,37 @@ def _get_property(interface, path, prop_name):
     # 读取指定 BlueZ 对象某接口的单个属性 返回属性值
     return _get_object(path).Get(interface, prop_name, dbus_interface=DBUS_PROP_IFACE)
 
+def _to_dbus_variant(value):
+    # Properties.Set 第三参数的 D-Bus 签名必须为 'v'(variant)。
+    # dbus-python 依赖代理对象内省结果自动包装 variant;当内省失败
+    # (bluetoothd 忙碌/刚重启/名称未就绪的瞬间)会退化为按值的原生类型
+    # 序列化,产生 "ssb"/"sss" 等错误签名,被总线以
+    # UnknownMethod: Method "Set" with signature "ssb" doesn't exist 拒绝。
+    # 该错误曾连锁触发"软复位→USB 复位→深层恢复",导致配对成功瞬间
+    # bluetoothd 被重启、已连设备全部断开、适配器重枚举为 hci1。
+    # 显式提升 variant_level=1 使签名恒为 "ssv",不再依赖内省结果。
+    # dbus-python 没有 dbus.Variant 类型；已包装的值通过 variant_level 识别。
+    # 不能使用 isinstance(value, dbus.Variant)，否则在 dbus-python 环境会直接
+    # 抛 AttributeError: module 'dbus' has no attribute 'Variant'。
+    if hasattr(value, 'variant_level'):
+        if getattr(value, 'variant_level', 0) > 0:
+            return value
+        # 同类型副本,提升为 variant 层级 1
+        return type(value)(value, variant_level=1)
+    if isinstance(value, bool):
+        return dbus.Boolean(value, variant_level=1)
+    if isinstance(value, int):
+        return dbus.UInt32(value, variant_level=1)
+    if isinstance(value, float):
+        return dbus.Double(value, variant_level=1)
+    if isinstance(value, str):
+        return dbus.String(value, variant_level=1)
+    return value
+
 def _set_property(interface, path, prop_name, value):
-    # 设置指定 BlueZ 对象某接口的单个属性 value 通常需用 dbus.* 类型包装 返回 Set 方法返回值
-    return _get_object(path).Set(interface, prop_name, value, dbus_interface=DBUS_PROP_IFACE)
+    # 设置指定 BlueZ 对象某接口的单个属性 value 需用 dbus.* 类型包装
+    # 值统一经 _to_dbus_variant 提升为 variant(签名恒为 "ssv")后调用
+    return _get_object(path).Set(interface, prop_name, _to_dbus_variant(value), dbus_interface=DBUS_PROP_IFACE)
 
 _mo_cache = None
 _mo_cache_time = 0
@@ -319,6 +347,9 @@ def _ensure_bluetoothd():
             logger.error("蓝牙服务启动失败")
             _bt_start_fail_time = now
             return False
+        # 服务由停止转为运行(bluetoothd 可能经历过重启),Agent 注册已随
+        # 进程丢失,必须重新注册,否则配对/入站连接授权无人应答
+        _reensure_agent()
     return True
 
 def _try_usb_reset_adapter():
@@ -538,14 +569,12 @@ def _deep_reset_bluetooth_adapter() -> bool:
 
     adapter = _find_adapter_path()
     if adapter:
-        try:
-            _set_property(BLUEZ_IFACE_ADAPTER, adapter, 'Powered', dbus.Boolean(True))
-            time.sleep(0.5)
-            if _get_property(BLUEZ_IFACE_ADAPTER, adapter, 'Powered'):
-                logger.debug("深层恢复成功：btusb 模块重载后适配器已上电")
-                return True
-        except dbus.exceptions.DBusException as e:
-            logger.warning(f"深层恢复后适配器上电失败: {e}")
+        if _set_adapter_powered(adapter):
+            logger.debug("深层恢复成功：btusb 模块重载后适配器已上电")
+            # 深层恢复重启了 bluetoothd,Agent 注册被清空,必须重新注册
+            _reensure_agent()
+            return True
+        logger.warning("深层恢复后适配器上电失败(含重试)")
     else:
         logger.warning("深层恢复后 BlueZ 仍未识别适配器")
 
@@ -634,6 +663,39 @@ def _reset_usb_device_by_match(vendor_hex: str = '', product_hex: str = '', keyw
         return True
     return False
 
+def _reensure_agent():
+    # bluetoothd 重启(软复位/深层恢复/外部启动)会清空本应用注册的 Agent
+    # (bluezd 内存态丢失)。Agent 缺失时,未受信设备入站连接(A2DP/AVDTP 等)
+    # 的 AuthorizeService 请求无人应答而被 BlueZ 拒绝——表现为"手机已连接
+    # 却注册不了音频设备"。故任何服务重启路径恢复后必须强制重新注册。
+    # force=True 跳过 ensure_agent 的乐观短路检测——Introspect 成功并不代表
+    # Agent 注册仍在(bluetoothd 重启后 /org/bluez 仍可 Introspect)。
+    try:
+        import bluetooth_agent
+        if bluetooth_agent.ensure_agent(force=True):
+            logger.info("bluetoothd 重启后已重新注册蓝牙 Agent")
+    except Exception as e:
+        logger.debug(f"bluetoothd 重启后重新注册 Agent 失败: {e}")
+
+def _set_adapter_powered(adapter, attempts=5, delay=1.5):
+    # 带重试的适配器上电。bluetoothd 刚启动/忙碌时 Set Powered 可能瞬时返回
+    # org.bluez.Error.Busy(初始化未完成),短暂重试即可恢复;不应据此判定
+    # "无法上电"而升级到 USB 复位/rmmod 深层恢复造成 HCI 重枚举。
+    last_err = None
+    for i in range(attempts):
+        try:
+            _set_property(BLUEZ_IFACE_ADAPTER, adapter, 'Powered', dbus.Boolean(True))
+            time.sleep(0.5)
+            if _get_property(BLUEZ_IFACE_ADAPTER, adapter, 'Powered'):
+                return True
+        except dbus.exceptions.DBusException as e:
+            last_err = e
+            logger.debug(f"设置 Powered=True 失败(第 {i + 1}/{attempts} 次): {e}")
+            time.sleep(delay)
+    if last_err is not None:
+        logger.warning(f"适配器上电失败(已重试 {attempts} 次): {last_err}")
+    return False
+
 def _soft_restart_bluetoothd() -> bool:
     # 分级恢复的第一档(代价最低)：仅重启 bluetooth 服务，不动 USB/内核模块。
     # 绝大多数"适配器已在但 BlueZ 侧异常/Powered 置位失败"都能被服务重启修复，
@@ -647,15 +709,13 @@ def _soft_restart_bluetoothd() -> bool:
     adapter = _find_adapter_path()
     if not adapter:
         return False
-    try:
-        _set_property(BLUEZ_IFACE_ADAPTER, adapter, 'Powered', dbus.Boolean(True))
-        time.sleep(0.5)
-        if _get_property(BLUEZ_IFACE_ADAPTER, adapter, 'Powered'):
-            logger.debug("软复位成功：适配器已识别并上电")
-            return True
-    except dbus.exceptions.DBusException as e:
-        logger.warning(f"软复位后适配器上电失败: {e}")
-    return False
+    if not _set_adapter_powered(adapter):
+        logger.warning("软复位后适配器上电失败(含重试)")
+        return False
+    logger.debug("软复位成功：适配器已识别并上电")
+    # 服务重启清空了 Agent 注册,必须重新注册,否则入站连接授权无人应答
+    _reensure_agent()
+    return True
 
 def _reset_in_cooldown():
     # 判断是否处于 USB 复位冷却窗口内 冷却期内跳过复位 避免高频重枚举导致 HCI 跳线/内核报错
@@ -688,24 +748,26 @@ def _power_on_adapter_locked():
             time.sleep(3)
             adapter = _find_adapter_path()
             if adapter:
-                try:
-                    _set_property(BLUEZ_IFACE_ADAPTER, adapter, 'Powered', dbus.Boolean(True))
-                    time.sleep(0.5)
-                    if _get_property(BLUEZ_IFACE_ADAPTER, adapter, 'Powered'):
-                        logger.debug("USB 复位后适配器成功识别并上电")
-                        return True
-                except dbus.exceptions.DBusException as e:
-                    logger.warning(f"USB 复位后适配器上电失败: {e}")
+                # USB 复位后适配器可能被重枚举(编号漂移),此处已重解析路径;
+                # 上电走带重试助手,避免 bluetoothd 初始化未完成时的瞬时 Busy
+                # 被误判为失败而继续升级到深层恢复
+                if _set_adapter_powered(adapter):
+                    logger.debug("USB 复位后适配器成功识别并上电")
+                    return True
             else:
                 logger.warning("USB 复位后 BlueZ 仍未识别适配器")
         return _deep_reset_bluetooth_adapter()
     try:
-        _set_property(BLUEZ_IFACE_ADAPTER, adapter, 'Powered', dbus.Boolean(True))
-        time.sleep(0.5)
+        # 快速路径:适配器已上电直接返回。配对成功后/连接入口/保活都会高频
+        # 调用本函数,若无条件重设 Powered,一次 D-Bus 抖动(内省失败/瞬时
+        # 错误)即触发"软复位→USB 复位→深层恢复"级联——重启 bluetoothd 断开
+        # 全部已连设备并重枚举 HCI(曾导致配对成功瞬间音箱被断、hci0→hci1)。
         if _get_property(BLUEZ_IFACE_ADAPTER, adapter, 'Powered'):
             return True
     except dbus.exceptions.DBusException as e:
-        logger.warning(f"适配器上电失败: {e}")
+        logger.debug(f"读取适配器 Powered 状态失败(继续尝试上电): {e}")
+    if _set_adapter_powered(adapter):
+        return True
 
     try:
         rfkill = run_command("rfkill list 2>/dev/null", timeout=3)
@@ -732,14 +794,12 @@ def _power_on_adapter_locked():
     _last_reset_time = time.time()
     if _try_usb_reset_adapter():
         time.sleep(2)
-        try:
-            _set_property(BLUEZ_IFACE_ADAPTER, adapter, 'Powered', dbus.Boolean(True))
-            time.sleep(0.5)
-            if _get_property(BLUEZ_IFACE_ADAPTER, adapter, 'Powered'):
-                logger.debug("USB 复位后适配器成功上电")
-                return True
-        except dbus.exceptions.DBusException as e:
-            logger.debug(f"USB 复位后适配器上电失败: {e}")
+        # USB 复位后适配器可能被重枚举为不同 hci 编号(如 hci0→hci1),
+        # 必须重新解析路径;在旧路径上 Set Powered 会误判失败并继续升级复位
+        adapter = _find_adapter_path() or adapter
+        if _set_adapter_powered(adapter):
+            logger.debug("USB 复位后适配器成功上电")
+            return True
         logger.warning("USB 复位后适配器仍无法上电")
     else:
         logger.warning("USB 复位失败，无法恢复蓝牙适配器")
@@ -1098,8 +1158,16 @@ _ACTIVATING_TIMEOUT = 30
 _activation_fail_counts = {}
 _activation_retry_after = {}
 _ACTIVATION_BACKOFF_STEPS = (60, 180, 300)
+# 音频 endpoint 被旧 WirePlumber/其他会话占用时，BlueZ 已连接但 PipeWire 无节点。
+# 断开重连可让当前 WirePlumber 重新注册 endpoint；120s 冷却避免反复断链。
+_audio_sink_recovery_last = {}
+_AUDIO_SINK_RECOVERY_COOLDOWN = 120
 # 设备 A2DP 方向缓存(UUID 集合在连接期间不变，避免每轮保活重复走 D-Bus)
 _audio_role_cache = {}
+# 端点级恢复(WirePlumber 重启)冷却：断开重连也救不回时才动用，
+# 重启会短暂中断全部音频路由，600s 内最多一次
+_WP_ENDPOINT_RESTART_COOLDOWN = 600
+_wp_endpoint_restart_last = 0.0
 
 def _get_device_uuid_shorts(mac):
     # 读取设备 UUID 短码集合；设备不存在/无 UUID 返回空集合
@@ -1116,7 +1184,7 @@ def _get_device_uuid_shorts(mac):
 def _get_device_audio_role(mac):
     # 判断设备相对本机的 A2DP 方向：
     #   'sink'   音箱/耳机(暴露 AudioSink 110B)：本机推流给它，走 activate_bluez_sink
-    #   'source' 手机等(暴露 AudioSource 110A)：它推流给本机，节点 bluez_source.*
+    #   'source' 手机等(暴露 AudioSource 110A)：它推流给本机，节点 bluez_source.* / bluez_input.*
     #            由设备端发起播放(AVDTP transport)才创建，本机无法主动拉起
     #   ''       未知(UUID 未就绪/非音频设备)：按传统 sink 兜底处理
     cached = _audio_role_cache.get(mac)
@@ -1131,6 +1199,52 @@ def _get_device_audio_role(mac):
     if role:
         _audio_role_cache[mac] = role
     return role
+
+def _device_has_bluez_node(mac, pw_data=None):
+    # 判断指定设备的 bluez 节点是否已出现(输出/输入任一)
+    if pw_data is None:
+        pw_data = pw_dump()
+    mac_us = mac.replace(':', '_').lower()
+    return any(
+        isinstance(obj, dict) and obj.get('type') == 'PipeWire:Interface:Node'
+        and mac_us in str(obj.get('info', {}).get('props', {}).get('node.name', '') or '').lower()
+        for obj in pw_data
+    )
+
+def _bluez_pw_stats(mac):
+    # 诊断辅助：pw-dump 中该设备的 bluez Device 对象与 Node 数量。
+    # Device 有/Node 无 = 监控看到了设备但 transport 未建立(端点协商层问题)；
+    # Device 也无 = WirePlumber bluez 监控根本没接管该设备。
+    pw_data = pw_dump()
+    mac_us = mac.replace(':', '_').lower()
+    mac_colon = mac.upper()
+    devices = nodes = 0
+    for obj in pw_data:
+        if not isinstance(obj, dict):
+            continue
+        props = obj.get('info', {}).get('props', {}) or {}
+        if obj.get('type') == 'PipeWire:Interface:Device':
+            addr = str(props.get('api.bluez5.address', '') or '').upper()
+            dev_name = str(props.get('device.name', '') or '').lower()
+            if addr == mac_colon or (mac_us in dev_name):
+                devices += 1
+        elif obj.get('type') == 'PipeWire:Interface:Node':
+            if mac_us in str(props.get('node.name', '') or '').lower():
+                nodes += 1
+    return f"PW蓝牙Device对象={devices}, 本设备节点={nodes}"
+
+def _other_pw_instances():
+    # 检测非 root 用户的 pipewire/wireplumber/pipewire-pulse 实例(桌面会话)。
+    # 它们会向 BlueZ 注册自己的 MediaEndpoint：蓝牙 transport 可能被协商到
+    # 桌面会话的端点上，root 侧(本应用管理的) PipeWire 因此永远看不到
+    # bluez 节点——表现为"已连接但长期等待音频接管"，且重启 WirePlumber 无效。
+    try:
+        result = run_command(
+            "ps -eo user,pid,comm 2>/dev/null | grep -E 'pipewire|wireplumber' | grep -v -E '^[[:space:]]*root'",
+            timeout=3)
+        return [l.strip() for l in (result.get('stdout') or '').splitlines() if l.strip()]
+    except Exception:
+        return []
 
 def keep_bluetooth_alive():
     if _is_manual_power_off():
@@ -1155,7 +1269,7 @@ def keep_bluetooth_alive():
         )
         mac = dev['mac']
         if not has_sink and _get_device_audio_role(mac) == 'source':
-            # 手机等 A2DP source 设备：bluez_source.* 节点由设备端开始播放才创建，
+            # 手机等 A2DP source 设备：bluez_source.* / bluez_input.* 节点由设备端开始播放才创建，
             # "已连接但无节点"是正常待播状态而非故障。不拉起激活线程，
             # 避免周期性"激活失败"误报与前端闪烁。
             logger.debug(f"设备 {mac} 为 A2DP source，输入节点将在设备端开始播放后出现，无需激活")
@@ -1196,7 +1310,136 @@ def _activate_audio(mac):
                 _activation_fail_counts[mac] = fails
                 backoff = _ACTIVATION_BACKOFF_STEPS[min(fails, len(_ACTIVATION_BACKOFF_STEPS)) - 1]
                 _activation_retry_after[mac] = time.time() + backoff
-            logger.warning(f"蓝牙设备 {mac} 音频激活连续 {fails} 次失败，{backoff}s 内暂停自动激活")
+            # 关键诊断：无节点时区分三种根因——设备没有 A2DP sink 能力 /
+            # WirePlumber 未注册 bluez endpoint / endpoint 正常但协商失败。
+            # 这些信息决定下一步修复动作，也是排查"长期等待音频接管"的依据。
+            shorts = _get_device_uuid_shorts(mac)
+            ready = check_bluetooth_audio_ready()
+            logger.warning(
+                f"蓝牙设备 {mac} 音频激活连续 {fails} 次失败，{backoff}s 内暂停自动激活。"
+                f"诊断: A2DP输出(110B)={'有' if _A2DP_SINK_UUID in shorts else '无'}, "
+                f"A2DP输入(110A)={'有' if _A2DP_SOURCE_UUID in shorts else '无'}, "
+                f"HFP(111E)={'有' if '111E' in shorts else '无'}, "
+                f"蓝牙音频环境就绪={ready}, {_bluez_pw_stats(mac)}, "
+                f"非root音频实例={_other_pw_instances() or '无'}")
+            # 蓝牙音频环境未就绪 = WirePlumber 根本没有注册 bluez endpoint，
+            # 断开重连无法恢复；须重部署配置并重启 WirePlumber
+            # (deploy_bluez_config 内部有 600s 自愈冷却与活跃流守卫，不会风暴)
+            if not ready:
+                try:
+                    logger.warning(f"蓝牙设备 {mac} 激活失败且蓝牙音频环境未就绪，尝试重部署 WirePlumber 蓝牙配置")
+                    ensure_wireplumber_bluez_config()
+                except Exception as e:
+                    logger.warning(f"重部署 WirePlumber 蓝牙配置失败: {e}")
+
+def _restart_wireplumber_for_endpoints(mac):
+    """端点级最后一级恢复：重启 WirePlumber 使其重新向 BlueZ 注册 MediaEndpoint。
+
+    适用场景(由日志实证)：设备 A2DP 能力正常(110B=有)、check_bluetooth_audio_ready=True
+    (bluez 枚举节点存在)，但 Connect 半秒即成功、始终无 bluez_output 节点——
+    即 WirePlumber 进程活着而端点注册已丢失。此时断开重连无效(BlueZ 侧没有
+    音频端点可协商)，唯一有效动作是重启 WirePlumber 触发端点重注册。
+    600s 冷却防止重启风暴(重启会短暂中断全部音频路由)。
+    """
+    global _wp_endpoint_restart_last
+    now = time.time()
+    if now - _wp_endpoint_restart_last < _WP_ENDPOINT_RESTART_COOLDOWN:
+        remaining = int(_WP_ENDPOINT_RESTART_COOLDOWN - (now - _wp_endpoint_restart_last))
+        logger.debug(f"WirePlumber 端点恢复重启冷却期内(剩余 {remaining}s)，跳过 (设备 {mac})")
+        return False
+    _wp_endpoint_restart_last = now
+    others = _other_pw_instances()
+    if others:
+        logger.warning(
+            f"检测到非 root 音频会话: {others}。蓝牙 transport 可能被协商到该会话的端点，"
+            f"root 侧(本应用管理的) PipeWire 因此看不到节点。先停止该会话的音频实例，"
+            f"再重启 root 侧 WirePlumber 重新注册端点")
+        # 停止抢占端点的桌面会话实例(PipeBridge 以 root 独占管理音频)。
+        # 实测根因：桌面会话 WirePlumber 的端点抢走了蓝牙 transport，
+        # root 侧重启无法解决，必须先移除竞争端点
+        try:
+            from utils import _stop_nonroot_pw_instances
+            _stop_nonroot_pw_instances()
+        except Exception as e:
+            logger.warning(f"停止非 root 音频会话失败: {e}")
+    try:
+        from system_manager import get_wp_config_manager
+        logger.warning(
+            f"设备 {mac} 断开重连后仍无音频节点，判定为 WirePlumber 蓝牙端点注册丢失，"
+            f"重启 WirePlumber 重新注册端点")
+        get_wp_config_manager().restart_wireplumber()
+    except Exception as e:
+        logger.warning(f"重启 WirePlumber 失败: {e}")
+        return False
+    # WirePlumber 启动并重注册端点
+    time.sleep(3)
+    if _device_has_bluez_node(mac):
+        logger.info(f"设备 {mac} 在 WirePlumber 重启后音频节点已出现")
+        return True
+    # 端点已重注册，但已连接设备不会自动重协商 transport：断开重连一次。
+    # 本路径自身有 600s 冷却，故绕过单设备 120s 冷却(上次恢复刚消耗过)
+    _audio_sink_recovery_last.pop(mac, None)
+    ok = _recover_audio_sink_by_reconnect(mac)
+    if ok:
+        logger.info(f"设备 {mac} 在 WirePlumber 重启+重连后音频节点已恢复")
+    return ok
+
+def _recover_audio_sink_by_reconnect(mac):
+    # 针对“BlueZ 已连接但 PipeWire 没有 bluez_output.*”的恢复。
+    # 典型场景：应用/系统重启时，旧 WirePlumber 或其他用户会话曾注册过 BlueZ endpoint；
+    # 新的 root WirePlumber 启动后无法接管已存在的 transport，表现为设备已连接但无音频节点。
+    # 断开并重连该设备可让当前 WirePlumber 重新协商 A2DP/HFP endpoint。
+    now = time.time()
+    if now - _audio_sink_recovery_last.get(mac, 0) < _AUDIO_SINK_RECOVERY_COOLDOWN:
+        logger.debug(f"设备 {mac} 音频 endpoint 恢复重连处于冷却期，跳过")
+        return False
+    _audio_sink_recovery_last[mac] = now
+
+    device_path = _find_device_path(mac)
+    if not device_path:
+        logger.warning(f"音频 endpoint 恢复失败: 未找到设备 {mac}")
+        return False
+
+    logger.warning(f"设备 {mac} 已连接但 PipeWire 未接管音频，尝试断开重连以恢复 endpoint")
+    # 抑制自动重连管理器：它监听到断开事件后会自行发起重连，与本恢复流程的
+    # Disconnect→Connect 竞争(日志中"计划重连/停止重连"交错)。恢复流程自己做
+    # 受控重连；重连成功后管理器会自动清除手动断开标记。
+    try:
+        rm = _get_reconnect_manager()
+        if rm:
+            rm.mark_manual_disconnect(mac)
+    except Exception as e:
+        logger.debug(f"标记手动断开(抑制自动重连)失败: {e}")
+    try:
+        _get_object(device_path).Disconnect(dbus_interface=BLUEZ_IFACE_DEVICE)
+    except dbus.exceptions.DBusException as e:
+        logger.warning(f"设备 {mac} 恢复重连时断开失败(继续尝试连接): {e}")
+
+    time.sleep(2)
+    try:
+        _get_object(device_path).Connect(dbus_interface=BLUEZ_IFACE_DEVICE)
+    except dbus.exceptions.DBusException as e:
+        logger.warning(f"设备 {mac} 恢复重连失败: {e}")
+        return False
+
+    import audio_manager
+    # 轻量轮询：每秒只查节点是否出现(不调 activate_bluez_sink——它内部带 3 次重试，
+    # 节点不存在时每次空耗约 5s，旧写法 15 轮可拖到 90s+ 并超出前端超时)。
+    # 节点出现后再做一次 A2DP profile 激活。
+    mac_us = mac.replace(':', '_').lower()
+    for _ in range(30):
+        time.sleep(1)
+        pw_data = pw_dump()
+        has_node = any(
+            isinstance(obj, dict) and obj.get('type') == 'PipeWire:Interface:Node'
+            and mac_us in str(obj.get('info', {}).get('props', {}).get('node.name', '') or '').lower()
+            for obj in pw_data
+        )
+        if has_node and audio_manager.activate_bluez_sink(mac):
+            logger.info(f"设备 {mac} 断开重连后音频 endpoint 已恢复")
+            return True
+    logger.warning(f"设备 {mac} 断开重连后仍未恢复音频 endpoint")
+    return False
 
 def install_bluetooth_driver():
     pkgs = ["bluez", "bluez-tools", "libspa-0.2-bluetooth", "pipewire", "pipewire-pulse", "wireplumber"]
@@ -1791,10 +2034,30 @@ def _trust_and_activate_audio(mac, is_auto_reconnect=False):
             pw_check = run_command(f"{platform_paths.CMD_PW_DUMP} 2>/dev/null | grep -c {mac_us}")
             if pw_check["stdout"] and pw_check["stdout"].strip() != "0":
                 break
+        else:
+            # 节点 10s 未出现：当场输出根因诊断(不等恢复失败后的退避日志)，
+            # 短窗口导出的日志也能看到。区分：设备无 A2DP 能力 / 蓝牙音频环境未就绪 / 协商失败
+            shorts = _get_device_uuid_shorts(mac)
+            logger.warning(
+                f"[音频接管] 设备 {mac} 已连接但 PipeWire 无节点。"
+                f"诊断: A2DP输出(110B)={'有' if _A2DP_SINK_UUID in shorts else '无'}, "
+                f"A2DP输入(110A)={'有' if _A2DP_SOURCE_UUID in shorts else '无'}, "
+                f"HFP(111E)={'有' if '111E' in shorts else '无'}, "
+                f"蓝牙音频环境就绪={check_bluetooth_audio_ready()}, {_bluez_pw_stats(mac)}, "
+                f"非root音频实例={_other_pw_instances() or '无'}")
 
         # 连接成功后确保蓝牙 sink 运行在 A2DP profile(启用 AVRCP)。
         # 不再设默认设备：默认设备完全由用户手动掌控。
         ok = audio_manager.activate_bluez_sink(mac)
+        if not ok:
+            # BlueZ 已连接但 PipeWire 无节点时，普通 profile 激活无法恢复；
+            # 断开重连一次，让当前 WirePlumber 重新注册 BlueZ endpoint。
+            ok = _recover_audio_sink_by_reconnect(mac)
+        if not ok:
+            # 最后一级：断开重连仍无节点 = WirePlumber 端点注册丢失
+            # (进程活着但 BlueZ 侧无 MediaEndpoint，Connect 半秒即返回)，
+            # 须重启 WirePlumber 重新注册端点
+            ok = _restart_wireplumber_for_endpoints(mac)
         # 音频激活后立即推送事件 让前端实时看到设备出现在音频列表中 避免 _trust_and_activate_audio 耗时数秒期间前端无更新
         if ok:
             try:
@@ -2040,7 +2303,9 @@ def set_device_alias(mac, alias):
     if not device_path:
         raise DeviceNotFoundError(f"设备 {mac} 未找到")
     try:
-        _get_object(device_path).Set(BLUEZ_IFACE_DEVICE, 'Alias', dbus.String(alias), dbus_interface=DBUS_PROP_IFACE)
+        # 直连 Properties.Set 需 variant 签名("ssv");统一走 _set_property
+        # (内部做 variant 提升),避免裸 dbus.String 产生 "sss" 错误签名
+        _set_property(BLUEZ_IFACE_DEVICE, device_path, 'Alias', dbus.String(alias))
         # 持久化交由 config.py 统一处理（键统一大写 MAC）
         config.set_device_alias(mac, alias)
         return f"别名已设为 {alias}"

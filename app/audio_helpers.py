@@ -329,6 +329,9 @@ def _build_extended_props(props, device_props):
         'device.description': get_prop_with_fallback(props, device_props, 'device.description'),
         'media.name': get_prop_with_fallback(props, device_props, 'media.name'),
         'node.driver': get_prop_with_fallback(props, device_props, 'node.driver'),
+        'api.bluez5.address': get_prop_with_fallback(props, device_props, 'api.bluez5.address'),
+        'api.bluez5.codec': get_prop_with_fallback(props, device_props, 'api.bluez5.codec'),
+        'api.bluez5.profile': get_prop_with_fallback(props, device_props, 'api.bluez5.profile'),
     }
 
 def _extract_node_audio_info(obj, pw_data):

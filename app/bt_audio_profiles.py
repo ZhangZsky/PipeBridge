@@ -58,15 +58,20 @@ def _find_bluez_card_path(mac):
 
 def _find_bluez_source_node(mac_us, pw_data):
     # 在 pw_data 中查找匹配 mac 的蓝牙 Source 节点,返回 {source_name, source_node_id} 或 None
+    # 兼容两种呈现:
+    #   bluez_source.<MAC> / Audio/Source
+    #   bluez_input.<MAC>  / Stream/Output/Audio
     for obj in pw_data:
         if not isinstance(obj, dict) or obj.get('type') != 'PipeWire:Interface:Node':
             continue
         obj_props = obj.get('info', {}).get('props', {})
         mc = obj_props.get('media.class', '')
-        if mc not in ('Audio/Source', 'Audio/Source/Virtual'):
+        if mc not in ('Audio/Source', 'Audio/Source/Virtual', 'Stream/Output/Audio'):
             continue
         node_name = obj_props.get('node.name', '')
-        if 'bluez' in node_name.lower() and mac_us.lower() in node_name.lower():
+        if ((node_name.startswith('bluez_source.')
+                or node_name.startswith('bluez_input.'))
+                and mac_us.lower() in node_name.lower()):
             return {'source_name': node_name, 'source_node_id': obj.get('id')}
     return None
 
